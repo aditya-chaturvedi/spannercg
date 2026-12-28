@@ -6,7 +6,7 @@ SpannerCG keeps a code knowledge graph in a remote database and serves it to AI 
 
 This document is the single low-level design for all of it: what the code does, why each choice was made, which source files changed, and what each test proves. It replaces the earlier per-phase plan and result documents (they remain in git history).
 
-Branch: `feat/postgres-backend`. Status: **experimental**. Everything below is implemented and tested except the items in [section 14](#14-known-gaps-and-roadmap).
+Branch: `feat/postgres-backend`. Status: **experimental**. Everything below is implemented and tested except the items in [section 14](#14-known-gaps-and-roadmap). Native search and the closure timeout fallback are described in sections 7.3 and 7.4.
 
 ---
 
@@ -154,7 +154,14 @@ Point and batch lookups by id, name, lower name, qualified name, file; incoming 
 - **The in-memory `SearchShim` answers search at every repo size.** It is the same FTS5-backed index attach mode already uses for Spanner, built from a keyset scan of `nodes` (`startSearchShim`, `fetchAllNodeRows`, pages of 5000), so results are identical to SQLite. It is rebuilt after any write (`invalidate`).
 - `SPANNERCG_SHIM_MAX_NODES` (default 500,000) only triggers a **warning** above the threshold. The shim is never switched off by size, which is the owner's decision (explore output must be identical to SQLite at every size). *Correction to the earlier plan text:* the plan said that above the threshold the shim would stream into a temp-file SQLite index. The implementation builds the same in-memory index and warns; startup time and memory grow with node count. Streaming to a temp file was not built.
 - If the build throws, the store logs the reason and falls back to server-side search.
-- **Fallback search** (`SPANNERCG_NO_SEARCH_SHIM=1` or no FTS5 runtime): `LIKE`, then a fuzzy stage. There is no full-text stage yet, so exact FTS5 parity is asserted only with the shim, and the one parity test that needs it is skipped when the shim is disabled. Native `tsvector`/`pg_trgm` search is future work (section 14). Spike notes for it: `to_tsvector('simple')` splits `foo_bar` but not `camelCase`, so it must reuse the repo's own identifier segmentation; tsvector errors above 1 MB (use `left()`); `pg_trgm` installs on stock PG 17 but Aurora/RDS availability is unverified.
+- **Native fallback search** (`SPANNERCG_NO_SEARCH_SHIM=1`, or no FTS5 runtime). `searchNodes` runs the same pipeline as Spanner and SQLite: parse `kind:`/`lang:`/`path:`/`name:` filters, **full-text stage**, then `LIKE` (only if the full-text stage found nothing), then fuzzy edit distance, then the exact-name supplement, then the shared rescoring (`kindBonus`, `scorePathRelevance`, `nameMatchBonus`), then the hard path/name filters. Only the first stage is new:
+  - Query terms are sanitized exactly like the FTS5 path (`::` becomes a space; quotes, `*`, `()`, `:`, `^`, `|`, `&`, `-` are removed; `AND`/`OR`/`NOT`/`NEAR` dropped; at most 12 terms), each becomes a quoted prefix lexeme (`'term':*`, with `'` and `\` doubled) through `to_tsquery('simple', …)`, and the terms are OR-ed with `||`. All values are bound parameters; the tsquery text is never interpolated.
+  - The match predicate is `vector @@ query OR name_lower LIKE '%query%'` (the substring leg plays the role of Spanner's n-gram leg). `ts_rank` with weights name 20 : qualified name 5 : signature 2 : docstring 1 (`{0.05, 0.1, 0.25, 1.0}` in D,C,B,A order) times `PG_FTS_SCORE_SCALE` (8) is the raw score; substring-only hits rank 0 and are ordered after token hits, then rescoring differentiates them. Candidate pool is `max(limit*5, 100)`, as in FTS5.
+  - **The tsvector** is `setweight(to_tsvector('simple', …))` over `name`, `left(qualified_name, 2000)`, `left(signature, 5000)`, `left(docstring, 20000)`, concatenated (`PG_FTS_VECTOR_SQL` in `pg-schema.ts`, used verbatim for both the index and the query so the planner can use it). **Every value is first split on non-alphanumeric characters** (`regexp_replace(x, '[^[:alnum:]]+', ' ', 'g')`), as FTS5's unicode61 tokenizer does. Without this, PostgreSQL's default parser keeps `src/api/token0.ts` as one file-path lexeme and a prefix query for `token` never matches it; qualified names carry the file path, so this was the dominant source of disagreement with the shim (multi-word golden queries scored 0.6 before the fix and 0.99 after). `camelCase` names stay one lowercase lexeme, as in FTS5 and Spanner.
+  - **Indexes** (`ensurePgSearchIndexes`, run by the writer in `PostgresStore.create/openOrCreate`, idempotent, race-safe): `idx_nodes_fts` (GIN on the tsvector expression) recorded as `schema_versions` component `search`; and, when `pg_trgm` is installed or creatable (`CREATE EXTENSION IF NOT EXISTS pg_trgm`, a trusted extension on RDS, Aurora and Cloud SQL), `idx_nodes_name_trgm` (GIN `gin_trgm_ops` on `name_lower`) recorded as `search-trgm`. Neither is needed for correctness: without them the same queries run as scans, and a failure to create them is logged once (full-text) or silent (trigram) and never fails open or push. A graph created before this step gains both on its next writer open; the one-time build blocks writes to `nodes` while it runs. Readers never create anything.
+  - A query the tsquery parser rejects returns no rows from this stage and falls through to `LIKE`, the same contract as the FTS5 path.
+  - **Measured agreement with the shim** (golden set of 35 queries over a 2,500-node Zipf-skewed synthetic graph: single words common to selective, identifiers, 2 to 3 words, prefixes, `snake_case`): tie-aware top-10 value 0.993 (each native hit weighted by the score the shim gives that node, divided by the shim's own top-10 total), 0.88 identical ids. Ties are common (same kind, similar paths), so identical ids is the wrong yardstick; the scale factor is flat between 3 and 16. `ts_rank` has no IDF, unlike bm25, so rare-term weighting differs; the shared bonuses dominate final order.
+- Spike notes still true: tsvector errors above 1 MB (hence `left()`); `pg_trgm` availability on a managed service is unverified here.
 
 ### 7.4 The nine `gql*` traversal operations
 
@@ -163,12 +170,12 @@ All nine exist; `BatchingStore` no longer rejects.
 | Operation | Implementation |
 |---|---|
 | `gqlNeighborhoodIds`, `gqlNeighborhoodIdsMulti` | One six-leg `UNION` over `edges` and `nodes` (out, in, out-out, in-in, out-in, in-out), degrading to the anchors on error like the per-leg catch it replaces. |
-| `gqlDirectedClosureIds` | `WITH RECURSIVE` with a depth bound, run in a read-only transaction with `statement_timeout` (`SPANNERCG_PG_GQL_TIMEOUT_MS`, default 30 s). `UNION` (not `UNION ALL`) terminates on cycles. |
+| `gqlDirectedClosureIds` | `WITH RECURSIVE r(id, d)` with a depth bound, in a read-only transaction with `statement_timeout` (`SPANNERCG_PG_GQL_TIMEOUT_MS`, default 30 s). `UNION` (not `UNION ALL`) over `(id, depth)` bounds the work at nodes times depth and ends cycles. **On SQLSTATE 57014 (the timeout) it degrades to a level-batched BFS** (`closureBfs`: one bounded query per hop, visited cap `SPANNERCG_PG_FLOW_MAX_VISITED`) that returns the same set, so a dense hub slows the answer down instead of failing it; `closureFallbacks` counts the degradations. Any other error is rethrown. |
 | `gqlFlowWitnesses`, `gqlFlowWitnessesMulti` | Client-side level-batched BFS over `calls` edges, at most 7 hops and a visited cap (`SPANNERCG_PG_FLOW_MAX_VISITED`), one batched query per depth for all active seeds. |
 | `gqlSupertypeImplCounts`, `gqlImplementerCounts` | Aggregates over `implements`/`extends` edges. |
 | `gqlSynthEdges`, `gqlHeuristicTouchIds` | Heuristic-provenance edge selects with deterministic ordering and a limit. |
 
-A recursive-CTE version of the flow witnesses is not built; the BFS is the shipped implementation.
+**Flow witnesses stay a client-side BFS, deliberately.** A recursive CTE cannot keep a global visited set (PostgreSQL's `CYCLE` clause is per path), so it must enumerate every simple path up to the hop limit. Measured on 20,000 nodes, fan-out 8, `calls` edges, one seed, five sinks, 7-hop limit: the level-batched BFS took 69 to 77 ms; the path-enumerating CTE took 3,079 ms for the same five sinks and grows exponentially with fan-out and depth. The CTE is faster to write and slower to run, so it was not shipped.
 
 ### 7.5 Metadata and the writer fence
 
@@ -233,9 +240,9 @@ New files
 | `src/registry/ledger-rules.ts` | Pure ledger decisions shared by both engines |
 | `src/db/pg-config.ts` | Profile, URL parsing, selection, redaction, identifier rules, worker profile, pool budget |
 | `src/db/postgres-client.ts` | Pool, transactions, retry, error mapping (only `pg` importer) |
-| `src/db/pg-schema.ts` | Idempotent schema bootstrap, readiness probe, reader grants |
+| `src/db/pg-schema.ts` | Idempotent schema bootstrap, readiness probe, reader grants, search index DDL and `ensurePgSearchIndexes`, the tsvector expression and score constants |
 | `src/db/pg-preflight.ts` | Connectivity/version/privilege/graph-presence checks and hints |
-| `src/db/postgres-store.ts` | The graph backend (about 1700 lines) |
+| `src/db/postgres-store.ts` | The graph backend (about 1800 lines) |
 | `src/db/remote-rows.ts` | Engine-neutral row types and mappers (moved from `spanner-store.ts`) |
 | `src/db/schema.postgres.sql`, `src/registry/schema.registry.postgres.sql` | DDL |
 | `src/registry/postgres-registry-store.ts`, `postgres-job-ledger.ts` | Registry and ledger |
@@ -291,7 +298,9 @@ Graph store
 | Suite | Proves |
 |---|---|
 | `postgres-store-pg` (23) | Bootstrap, writes, reads, NUL policy, clamp, FK behavior, `ctid`/`xmin` no-op re-push, CAS and stamp semantics, byte-order fixture, deletes |
-| `postgres-store-parity-pg` (17) | `GraphTraverser` and SEARCH/SCORE port equal SQLite; all nine `gql*` operations equal a JS oracle on seeded random graphs with cycles, parallel and dangling edges. With the shim disabled: 16 pass, 1 skipped (the FTS5-parity test) |
+| `postgres-store-parity-pg` (17) | `GraphTraverser` and SEARCH/SCORE port equal SQLite; all nine `gql*` operations equal a JS oracle on seeded random graphs with cycles, parallel and dangling edges. Runs twice in CI, with the shim and with `SPANNERCG_NO_SEARCH_SHIM=1` (the native full-text stage), both 17 of 17 |
+| `postgres-search-pg` (9) | Native search with the shim off, on a 2,500-node seeded synthetic graph: the full-text and trigram indexes exist and ensuring them again is a no-op; tie-aware top-10 value at least 0.9 against the shim over 35 golden queries (measured 0.993); the exact name ranks first; `kind`/`language`/`path:` filters hold; paging; hostile query text (`'`, `\\`, `foo:*`, `<->`, `& | !`, an unterminated quote, 5,000 characters, emoji, SQL text) never throws and never damages data; the planner can use `idx_nodes_fts` and `idx_nodes_name_trgm`; substring lookups equal the shim; a graph created before the indexes gains them on the next writer open while six openers race |
+| `postgres-traversal-pg` (5) | Directed closure on a seeded 1,500-node graph with cycles, dangling targets and a hub: the recursive CTE equals a JS oracle in both directions, with kind filters and depth bounds; the BFS fallback equals the same oracle; a 1 ms statement timeout on the hub degrades to BFS and still answers; the visited cap yields a subset without error; a non-timeout error is not swallowed |
 | `postgres-attach-pg` (9) | Attach by schema pin and by registry identity, preflight hints, router, per-request memo reset |
 
 Push pipeline and CLI
@@ -307,7 +316,7 @@ Push pipeline and CLI
 | `registry-chaos-graph-pg` (1, seeded) | The real CLI `sync` is crashed at seeded random points (after-claim, after-plan, graph-slab, between-pushes, registry-request, before-commit); every round heals and a follow-up is a no-op; the remote graph equals the local one. `SPANNERCG_PG_GRAPH_CHAOS_RUNS` (default 4, CI 8), `SPANNERCG_PG_CHAOS_SEED` |
 
 ### 12.3 CI (`.github/workflows/ci.yml`, job `pg-integration`)
-Matrix: PG 15 and 17 by direct and PgBouncer. Steps: `npm ci`, `npm run build` (workers and CLI tests use `dist/`), start the database (`pg-start.sh`, URL masked), run all `*-pg.test.ts` sequentially excluding the two chaos suites, `pg-gate.cjs deterministic`, then the chaos step (ledger chaos with 25 seeds plus 8 graph chaos rounds) and `pg-gate.cjs chaos`. The gate treats every file matching `/chaos/` as chaos mode.
+Matrix: PG 15 and 17 by direct and PgBouncer. Steps: `npm ci`, `npm run build` (workers and CLI tests use `dist/`), start the database (`pg-start.sh`, URL masked), run all `*-pg.test.ts` sequentially excluding the two chaos suites, `pg-gate.cjs deterministic`, the parity suite again with `SPANNERCG_NO_SEARCH_SHIM=1`, then the chaos step (ledger chaos with 25 seeds plus 8 graph chaos rounds) and `pg-gate.cjs chaos`. The gate treats every file matching `/chaos/` as chaos mode.
 
 ### 12.4 Test cases deliberately not ported
 - `batched-ref-cleanup`: a backend-independent resolver test over local SQLite; nothing to port.
@@ -320,9 +329,9 @@ Matrix: PG 15 and 17 by direct and PgBouncer. Steps: `npm ci`, `npm run build` (
 |---|---|
 | `tsc --noEmit` | Clean throughout |
 | All PostgreSQL suites | Pass on PG 15, PG 17, and behind PgBouncer |
-| Deterministic CI gate run locally as CI runs it | 11 suite files, 86 tests, passes on PG 15 direct and behind PgBouncer |
+| Deterministic CI gate run locally as CI runs it | 13 suite files, 100 tests, passes on PG 15 direct (earlier 11 files, 86 tests, also behind PgBouncer). The search, traversal, store and parity suites (54 tests) also pass on PG 17 and behind PgBouncer, and the parity suite with the shim off passes 17 of 17 on PG 15 and PgBouncer |
 | Chaos gate | 26 tests pass (ledger chaos 25 seeds + graph chaos 8 rounds); graph chaos also 12 rounds on PG 15 direct and behind PgBouncer |
-| Full suite (PG 15 env) | 3041 passed, 1 failed, 300 skipped. The failure is `daemon-socket-fallback`, which also fails on clean `main`. `mcp-initialize` and `watcher.test.ts` each failed once in an earlier full run under load and pass alone |
+| Full suite (PG 15 env), after the native search work | 3054 passed, 2 failed, 300 skipped. The failures are `daemon-socket-fallback`, which also fails on clean `main`, and one `watcher.test.ts` file-watch timing test that fails under whole-suite load and passes alone (3 of 3). `mcp-initialize` failed once in an earlier run for the same reason |
 | Deadlocks | 0 server-detected with six concurrent writers (so the retry path itself was not exercised on the graph write path) |
 | Push throughput (opt-in perf smoke, `SPANNERCG_PG_PERF=1`) | 100k nodes + 100k edges: first push 3.3 s (about 60k rows/s), unchanged re-push 2.1 s. Local container on loopback, not a network or Aurora number; no Spanner Omni baseline measured |
 
@@ -335,8 +344,8 @@ Not verified
 
 | Item | State |
 |---|---|
-| Native `tsvector`/`pg_trgm` search, fallback only, never auto-selected over the shim, using the repo's own segmentation, with `left()` truncation | Not built |
-| Recursive-CTE version of the flow witnesses | Not built; BFS ships |
+| Native `tsvector`/`pg_trgm` search, fallback only, never auto-selected over the shim | Built (section 7.3). Open: `pg_trgm` on RDS/Aurora/Cloud SQL, ranking on a real repository (the golden set is synthetic), `portal/collect.ts` code search |
+| Recursive-CTE flow witnesses | Evaluated and rejected on measurement (section 7.4); BFS ships. Closure gained a BFS timeout fallback |
 | `setup`/`connect --backend postgres`, `cg_reader`/`cg_writer` roles and grants documentation, config redaction, a `config.json` engine field, user docs | Not built (the reader grant helper exists) |
 | `portal/collect.ts` and the search-store openers still call the Spanner store directly; `memory-mirror.ts` is dead code | Open |
 | COPY fast path and an optional transaction-granular fence | Deferred; unnest meets the measured baseline |
@@ -359,6 +368,9 @@ Not verified
 11. **Passwords never serialize** (profiles, worker env, logs).
 12. **Spanner-visible text stays byte-identical**; PostgreSQL gets engine-conditional strings.
 13. **The `pg` driver is a regular, lazily loaded dependency.**
+14. **Native search normalises text before `to_tsvector`**, splitting on non-alphanumerics like FTS5 does, because the default parser's file-path and URL lexemes broke prefix matching on qualified names. Evidence: golden-set agreement with the shim went from 0.6 to 0.99 on multi-word queries.
+15. **Search indexes are created by writers only, as separate versioned components** (`search`, `search-trgm`), not folded into the graph DDL, so graphs created earlier upgrade in place without a table rebuild and a missing `pg_trgm` never blocks a push.
+16. **Flow witnesses stay a client-side BFS; closure falls back to BFS on a statement timeout.** A recursive CTE cannot hold a global visited set and was measured 40 times slower on a fan-out-8 graph.
 
 ## Appendix A: how the design was reviewed
 A proposer agent wrote the plan; a challenger agent attacked it against the code (19 findings: two blockers, nine major), all accepted and re-checked. Facts that changed the plan: `memory-mirror.ts` is dead code (attach mode is `SpannerStore` + `SearchShim` + `BatchingStore`); the seam is wider than `GraphStore`; `BatchingStore` rejects `gql*` when the inner store lacks them. No separate outside-model read was run. A council that accepts every finding produces less adversarial tension than ideal; the three points where the sides did not converge (shim size, edge foreign key, scope of the traversal operations) were settled by the owner and by the spike.

@@ -154,6 +154,13 @@ jobs:
       - name: Verify pg-results.json top-level & per-file gates
         run: node scripts/ci/pg-gate.cjs pg-results.json deterministic
 
+      - name: Parity suite again with the search shim off (native full-text path)
+        env:
+          SPANNERCG_PG_TEST_URL: ${{ steps.pg.outputs.url }}
+          SPANNERCG_PG_REQUIRED: '1'
+          SPANNERCG_NO_SEARCH_SHIM: '1'
+        run: npx vitest run __tests__/postgres-store-parity-pg.test.ts --fileParallelism=false --testTimeout=120000
+
       - name: Seeded ledger chaos soak (25 seeds)
         env:
           SPANNERCG_PG_TEST_URL: ${{ steps.pg.outputs.url }}

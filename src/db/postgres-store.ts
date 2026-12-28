@@ -35,7 +35,9 @@ import {
 import {
   assertPgIdentifier, pgPasswordFromEnv, quotePgIdent, type PostgresBackendConfig,
 } from './pg-config';
-import { bootstrapPgSchema, getGraphPgDDL, GRAPH_SCHEMA_VERSION } from './pg-schema';
+import {
+  bootstrapPgSchema, ensurePgSearchIndexes, getGraphPgDDL, GRAPH_SCHEMA_VERSION, PG_FTS_RANK_WEIGHTS, PG_FTS_SCORE_SCALE, PG_FTS_VECTOR_SQL,
+} from './pg-schema';
 import { PgPool, PgTxnAbort, withPgRetry, type PgPoolOptions, type PgTxnClient } from './postgres-client';
 
 const COMPONENT = 'graph';
@@ -125,6 +127,7 @@ export class PostgresStore implements GraphStore {
     const store = PostgresStore.open(cfg, opts);
     try {
       await withPgRetry(() => bootstrapPgSchema(store.pool, store.schema, COMPONENT, GRAPH_SCHEMA_VERSION, getGraphPgDDL()));
+      await ensurePgSearchIndexes(store.pool, store.schema);
     } catch (err) {
       await store.close().catch(() => undefined);
       throw err;
@@ -536,9 +539,8 @@ export class PostgresStore implements GraphStore {
 
   // ---------------------------------------------------------------------------
   // Search. The exact-parity shim answers every query; the code below is the
-  // fallback for SPANNERCG_NO_SEARCH_SHIM=1 or an FTS5-less runtime. Native
-  // ranked full-text search (tsvector) is phase P5; until then the full-text
-  // stage yields nothing and the LIKE and fuzzy stages answer.
+  // fallback for SPANNERCG_NO_SEARCH_SHIM=1 or an FTS5-less runtime: native
+  // tsvector full-text, then LIKE, then fuzzy, then the shared rescoring.
   // ---------------------------------------------------------------------------
 
   private filters(p: Params, kinds?: NodeKind[], languages?: Language[], alias = ''): string {
@@ -560,7 +562,9 @@ export class PostgresStore implements GraphStore {
     const { pathFilters, nameFilters } = parsed;
     const text = parsed.text;
 
-    let results: SearchResult[] = text ? [] : await this.searchAllByFilters({ kinds, languages, limit: limit * 5 });
+    let results: SearchResult[] = text
+      ? await this.searchNodesFullText(text, { kinds, languages, limit, offset })
+      : await this.searchAllByFilters({ kinds, languages, limit: limit * 5 });
     if (results.length === 0 && text.length >= 2) results = await this.searchNodesLike(text, { kinds, languages, limit, offset });
     if (results.length === 0 && text.length >= 3) results = await this.searchNodesFuzzy(text, { kinds, languages, limit });
 
@@ -614,6 +618,44 @@ export class PostgresStore implements GraphStore {
     const lists = await Promise.all(queries.map((qy) => this.searchNodes(qy, options).catch(() => [] as SearchResult[])));
     queries.forEach((qy, i) => out.set(qy, lists[i]!));
     return out;
+  }
+
+  /**
+   * Native full-text stage (fallback when the shim is off). Same shape as the Spanner stage:
+   * terms are sanitised like the FTS5 path, matched as OR of prefix lexemes over the weighted
+   * tsvector (name 20, qualified name 5, signature 2, docstring 1), plus a substring leg on the
+   * lower-cased name. Substring-only hits rank 0 and are ordered after token hits; the shared
+   * rescoring in `searchNodes` then differentiates them, as in the SQLite pipeline.
+   */
+  private async searchNodesFullText(query: string, o: SearchOptions): Promise<SearchResult[]> {
+    const { kinds, languages, limit = 100, offset = 0 } = o;
+    const terms = query
+      .replace(/::/g, ' ')
+      .replace(/['"*():^|&-]/g, ' ')
+      .split(/\s+/)
+      .filter((t) => t.length > 0)
+      .filter((t) => !/^(AND|OR|NOT|NEAR)$/i.test(t))
+      .slice(0, 12);
+    if (terms.length === 0) return [];
+    const p = new Params();
+    // A quoted lexeme with a prefix mark; only `'` and `\` are special inside the quotes.
+    const tq = terms
+      .map((t) => `to_tsquery('simple', ${p.add(`'${t.replace(/[\\']/g, (m) => m + m)}':*`)})`)
+      .join(' || ');
+    const sub = p.add(`%${query.toLowerCase().replace(/[\\%_]/g, (m) => `\\${m}`)}%`);
+    const ftsLimit = Math.max(limit * 5, 100);
+    const sql = `SELECT ${NODE_COLS},
+        ts_rank('${PG_FTS_RANK_WEIGHTS}'::float4[], ${PG_FTS_VECTOR_SQL}, ${tq}) * ${PG_FTS_SCORE_SCALE} AS score
+      FROM ${this.T.nodes}
+      WHERE (${PG_FTS_VECTOR_SQL} @@ (${tq}) OR name_lower LIKE ${sub})${this.filters(p, kinds, languages)}
+      ORDER BY score DESC, id ASC LIMIT ${p.add(ftsLimit)} OFFSET ${p.add(offset)}`;
+    try {
+      const rows = await this.q<RemoteNodeRow & { score: number | string }>(sql, p.values);
+      return rows.map((row) => ({ node: rowToNode(row), score: Number(row.score) }));
+    } catch {
+      // Same contract as the FTS5 path: a query the tsquery parser rejects falls through to LIKE.
+      return [];
+    }
   }
 
   private async searchAllByFilters(o: { kinds?: NodeKind[]; languages?: Language[]; limit: number }): Promise<SearchResult[]> {
@@ -1641,6 +1683,9 @@ export class PostgresStore implements GraphStore {
     return [...out];
   }
 
+  /** How many closures fell back to the level-batched BFS after a statement timeout (observability and tests). */
+  closureFallbacks = 0;
+
   async gqlDirectedClosureIds(id: string, direction: 'outgoing' | 'incoming', kinds: EdgeKind[], maxDepth: number): Promise<string[]> {
     const depth = Math.trunc(maxDepth);
     if (depth < 1 || kinds.length === 0) return [];
@@ -1650,6 +1695,7 @@ export class PostgresStore implements GraphStore {
     const [from, to] = out ? ['source', 'target'] : ['target', 'source'];
     // The anchor must be a node; each reached endpoint must be a node (the
     // outgoing target / the incoming source is one by construction of the FK).
+    // UNION (not UNION ALL) over (id, depth) bounds the work at nodes x depth and ends cycles.
     const sql = `
       WITH RECURSIVE r(id, d) AS (
         SELECT e.${to}, 1 FROM ${E} e ${out ? `JOIN ${N} n ON n.id = e.target` : `JOIN ${N} a ON a.id = e.target`}
@@ -1658,11 +1704,50 @@ export class PostgresStore implements GraphStore {
         SELECT e.${to}, r.d + 1 FROM r JOIN ${E} e ON e.${from} = r.id ${out ? `JOIN ${N} n ON n.id = e.target` : ''}
          WHERE e.kind = ANY($2::text[]) AND r.d < $3
       ) SELECT DISTINCT id FROM r`;
-    const rows = await this.pool.withTxn(
-      (c) => c.query<{ id: string }>(sql, [id, kinds, depth]),
-      { statementTimeoutMs: envInt('SPANNERCG_PG_GQL_TIMEOUT_MS', 30_000, 600_000), readOnly: true }
-    );
-    return rows.rows.map((r) => r.id);
+    try {
+      const rows = await this.pool.withTxn(
+        (c) => c.query<{ id: string }>(sql, [id, kinds, depth]),
+        { statementTimeoutMs: envInt('SPANNERCG_PG_GQL_TIMEOUT_MS', 30_000, 600_000), readOnly: true }
+      );
+      return rows.rows.map((r) => r.id);
+    } catch (err) {
+      // 57014 query_canceled: a dense hub made the single statement too slow. Degrade to
+      // level-batched BFS, which does one bounded query per hop and stops at the visited cap.
+      if ((err as { sqlstate?: string }).sqlstate !== '57014') throw err;
+      this.closureFallbacks++;
+      return this.closureBfs(id, out, kinds, depth);
+    }
+  }
+
+  /** Same result set as the recursive CTE (reachable in 1..maxDepth hops, anchor included only if a cycle returns to it), bounded by the visited cap. */
+  private async closureBfs(id: string, outgoing: boolean, kinds: EdgeKind[], maxDepth: number): Promise<string[]> {
+    const maxVisited = envInt('SPANNERCG_PG_FLOW_MAX_VISITED', 500_000, 5_000_000);
+    const E = this.T.edges;
+    const N = this.T.nodes;
+    const anchor = await this.q<{ id: string }>(`SELECT id FROM ${N} WHERE id = $1`, [id]);
+    if (anchor.length === 0) return [];
+    const reached = new Set<string>();
+    const expanded = new Set<string>([id]);
+    let frontier = [id];
+    for (let d = 1; d <= maxDepth && frontier.length > 0 && expanded.size < maxVisited; d++) {
+      const next: string[] = [];
+      for (let i = 0; i < frontier.length; i += 10_000) {
+        const batch = frontier.slice(i, i + 10_000);
+        const rows = outgoing
+          ? await this.q<{ nid: string }>(
+              `SELECT DISTINCT e.target AS nid FROM ${E} e JOIN ${N} n ON n.id = e.target
+               WHERE e.source = ANY($1::text[]) AND e.kind = ANY($2::text[])`, [batch, kinds])
+          : await this.q<{ nid: string }>(
+              `SELECT DISTINCT e.source AS nid FROM ${E} e
+               WHERE e.target = ANY($1::text[]) AND e.kind = ANY($2::text[])`, [batch, kinds]);
+        for (const r of rows) {
+          reached.add(r.nid);
+          if (!expanded.has(r.nid)) { expanded.add(r.nid); next.push(r.nid); }
+        }
+      }
+      frontier = next;
+    }
+    return [...reached];
   }
 
   async gqlSupertypeImplCounts(ids: string[]): Promise<Array<{ node: string; supertype: string; implementers: number }>> {

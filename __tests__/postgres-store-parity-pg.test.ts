@@ -348,9 +348,8 @@ export function main(): void {
     }
   }, 120_000);
 
-  // The no-shim fallback (LIKE, then fuzzy) has no full-text stage until native search lands (P5),
-  // so exact FTS5 parity is only asserted when the search shim answers (the default).
-  it.skipIf(process.env.SPANNERCG_NO_SEARCH_SHIM === '1')('search: token and prefix queries surface the same symbols (SEARCH/SCORE port)', async () => {
+  // Runs with the shim (exact FTS5 parity) and without it (native tsvector stage), same assertions.
+  it('search: token and prefix queries surface the same symbols (SEARCH/SCORE port)', async () => {
     // Exact token: both tokenizers keep camelCase names as one lowercased
     // token, so 'WorkerService' matches via the fulltext leg in both.
     for (const q of ['WorkerService', 'workerservice', 'helper']) {
