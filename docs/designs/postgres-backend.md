@@ -1,89 +1,367 @@
-# Native PostgreSQL backend for SpannerCG
+# Goal: run SpannerCG on native PostgreSQL
 
-Branch: `feat/postgres-backend`. Status: approved. P0 (spike) done, results in [postgres-backend/p0-results.md](postgres-backend/p0-results.md). P1 (seams) implemented, results in [postgres-backend/p1-results.md](postgres-backend/p1-results.md); P2 implemented (registry + job ledger on Postgres), results in [postgres-backend/p2-results.md](postgres-backend/p2-results.md), implemented, committed (`f4b7e5b`). P3 (PostgresStore + serve wiring) implemented, partly verified, results in [postgres-backend/p3-results.md](postgres-backend/p3-results.md), committed (`6bcf514`). P4 (push pipeline, workers, real CLI) implemented, results in [postgres-backend/p4-results.md](postgres-backend/p4-results.md), awaiting commit approval.
+SpannerCG keeps a code knowledge graph in a remote database and serves it to AI agents over MCP. Until now the remote database had to be Cloud Spanner (or Spanner Omni). The goal of this work is to let SpannerCG run, end to end, on a plain PostgreSQL 15+ server (RDS, Aurora PostgreSQL, Cloud SQL, self-hosted, a container), so a team can host it outside GCP, AWS first.
 
-Full detail (interfaces, DDL, per-phase steps, CI): [postgres-backend/detailed-plan.md](postgres-backend/detailed-plan.md).
-The challenger's critique: [postgres-backend/council-challenge.md](postgres-backend/council-challenge.md).
+"End to end" means: `index` and `sync` write a graph to PostgreSQL, the registry and job ledger live there too, `serve` attaches to it by repo identity, and `explore`, search, and the graph-query tools return what they return on SQLite and Spanner.
 
-## ELI5
-SpannerCG keeps its code graph in Google's Cloud Spanner database. We want it to also run on an ordinary PostgreSQL server, such as AWS Aurora, so teams outside GCP can host it. Today the part that reads the graph is already behind a clean interface, but the part that writes it and the part that tracks who is allowed to write are not. So the plan first puts clean interfaces around those two parts without changing behavior. Then it adds Postgres versions one piece at a time, proving each piece against the same tests the Spanner version passes. Existing Spanner users should see no change.
+This document is the single low-level design for all of it: what the code does, why each choice was made, which source files changed, and what each test proves. It replaces the earlier per-phase plan and result documents (they remain in git history).
 
-## Before → after
-- Before: one storage engine (Cloud Spanner, plus Omni and SQLite for local use). Writing and the job registry call Spanner types directly.
-- After: a `PostgresStore`, a Postgres registry and a Postgres job ledger sit beside the Spanner ones. Choose the engine in the connection profile. Everything above the storage layer (MCP tools, extraction, resolution) is unchanged.
+Branch: `feat/postgres-backend`. Status: **experimental**. Everything below is implemented and tested except the items in [section 14](#14-known-gaps-and-roadmap).
 
-## Why it matters
-The stated goal is hosting outside GCP (AWS first). Postgres is the portable choice: it runs on RDS, Aurora, Cloud SQL, other clouds, on-prem and in a local container.
+---
 
-## What caused this work
-A design conversation comparing a Postgres backend with Neptune and Aurora DSQL. The decision was native Postgres 15+ using native features. A proposer and a challenger agent then checked the plan against the code. Their findings changed it materially (see the Review record).
+## 1. Scope and non-goals
 
-## Big decisions
-1. **Bigger outcome (recommended off):** a managed AWS offering with a Terraform module, IAM-token auth and an engineer query gateway. It takes another phase of work and a network-model decision that only the owner can make. Docs-only in this branch.
-2. **Native Postgres 15+, no lowest-common-denominator subset.** Pick: yes. It runs on any Postgres; the DSQL-style subset was dropped at the owner's request.
-3. **Seams first (P1), no behavior change.** Pick: yes. Add `WriteSink`, `HydrationSource`, `RemoteGraphStore`, `IRegistryStore` and `IJobLedger` types. The existing `GraphStore` alone is too narrow: `SpannerStore` has about 70 public methods, and the read seam covers 36.
-4. **Do not rewrite `JobLedger`.** Pick: extract pure `ledger-rules.ts` and add a separate `PgJobLedger`, with one contract test run over both. A rewrite is the only step that could regress current Spanner users.
-5. **Search uses the existing in-memory SearchShim first.** Pick: yes. It already serves production search from an in-memory FTS5 index built from a node table scan, so Postgres gets results identical to SQLite on day one. **Decided by the owner: the shim stays on at every size, including above 500k nodes.** Above the threshold it warns and streams into a temp-file SQLite index; it never switches itself off. Native `tsvector` and `pg_trgm` search (P5) is the fallback used only when the shim is disabled (`SPANNERCG_NO_SEARCH_SHIM=1`) or its FTS5 runtime is missing, and for the portal code search. Explore output therefore stays identical to SQLite for every repo size.
-6. **Path queries:** a `isRemoteServing()` predicate separate from traversal capability, plus all nine `gql*` operations implemented in P3 as joins and level-batched BFS. **Decided by the owner: all nine are built in P3.**
-7. **Fencing:** `SELECT … FOR UPDATE` on the repos row and `FOR SHARE` guards in the same transaction, not `SERIALIZABLE`. Ledger transactions retry only on 40001 and 40P01, and re-read the outcome after an ambiguous COMMIT. Push workers get the per-slab fence by default, which Spanner workers lack today.
-8. **PgBouncer-safe by construction:** schema-qualified names and `SET LOCAL` only, with an architecture-guard lint and a CI leg through a real PgBouncer.
-9. **Tests:** GitHub Actions service containers (PG 15 and 17, with and without PgBouncer), `describe.runIf` so Postgres tests skip when no database is available, and a parametrized `describeEngine` helper rather than twin test files.
-10. **`pg` is a regular dependency,** loaded lazily. The bundle build uses `npm ci --omit=dev`.
-11. **Terraform for AWS and network provisioning:** out of scope here. Document VPN, PrivateLink, bastion or SSM as operator choices.
+In scope
+- A `PostgresStore` graph backend, a PostgreSQL registry, and a PostgreSQL job ledger, behind engine-neutral interfaces.
+- Writer side (`index`, `sync`, stateless sync, SCIP refresh, sharded and multi-process push) and reader side (`serve`, attach, repo router, cross-repo lookup) on PostgreSQL.
+- Spanner behavior unchanged. Spanner users see no difference.
 
-## Implementation plan
-The problem: storage writes and the job registry are welded to Spanner. The idea: put neutral interfaces around them, then add Postgres implementations behind those interfaces. The parts added: a `src/storage/` interface folder, a Postgres client, store, registry and ledger, a Postgres schema per repo, and a setup path. Nothing can be deleted yet; Spanner stays fully supported.
+Out of scope
+- Provisioning (Terraform for AWS, networking, IAM database auth). Operators choose VPN, PrivateLink, a bastion, or SSM to reach the database.
+- A lowest-common-denominator SQL subset. This targets native PostgreSQL 15+ and uses its features.
+- Neptune and Aurora DSQL, both evaluated and rejected (section 2).
+- Wiring `memory-mirror.ts` (dead code, nothing imports it).
 
-| Phase | What | Gate |
+## 2. Why native PostgreSQL
+
+| Option | Verdict | Reason |
 |---|---|---|
-| P0 | 2-day throwaway spike on real PG 15/17 behind PgBouncer: type parsing, `COPY` in a transaction, `FOR UPDATE` re-check, collation and lowercase behavior, btree size limits, FK vs no-FK at scale, keyset throughput, including shim startup time at 2M nodes | Decision table committed; confirms or rejects the deferred edge FK |
-| P1 | Seams only: `src/storage/*`, `IRegistryStore`, `IJobLedger`, pure ledger rules, error-code abstraction, architecture-guard updates | `tsc` clean, all unit tests, all Omni suites and chaos green, Omni outputs byte-identical |
-| P2 | Registry and job ledger on Postgres: client, registry DDL, `PostgresRegistryStore`, `PgJobLedger`, advisory-lock DDL bootstrap, grants helper, attach-resolver support | Ledger, failure-matrix and data-plane suites green on PG 15 and 17, direct and via PgBouncer; 25 seeded chaos runs with zero failures |
-| P3 | `PostgresStore`: graph schema, core writes, all reads, nine `gql*` ops, `isRemoteServing()`, shim streaming | Parity suite vs SQLite; `explore` golden outputs identical; two-request MCP test proves per-request memo reset. Shim startup and memory recorded at 500k and 1M synthetic nodes, with the warning shown above 500k. Merges as experimental, undocumented |
-| P4 | Push pipeline: deletes, slabs, workers, hydration, default fence | Full journey (index → push → attach → explore) on PG; chaos soak; throughput recorded |
-| P5 | Native `tsvector`/`pg_trgm` search with `left()` truncation (fallback only, never auto-selected over the shim), recursive-CTE traversal ops | Top-N overlap threshold on a golden set; CTE ops equal client BFS on fixtures; dense-hub timeout degrades gracefully |
-| P6 | `connect --backend postgres`, roles (`cg_reader`, `cg_writer`), docs, config redaction | Setup tests green; CLI end-to-end `connect → repos → explore` on PG in CI |
+| Native PostgreSQL 15+ | Chosen | The graph is relational (nodes, edges, refs). It runs on RDS, Aurora, Cloud SQL, other clouds, on-prem, and in a local container. |
+| Neptune | Rejected | Data is mostly relational, search is not built in, AWS-only. |
+| Aurora DSQL | Rejected as primary | Search gaps and transaction row limits would have forced a subset design. |
 
-Key schema rules: `COLLATE "C"` on every key and ordering column (Postgres default collation does not match Spanner or SQLite byte order, which would break the canonical edge-ordering contract); clamp indexed text at 2000 bytes, including `qualified_name`; `edges.source → nodes ON DELETE CASCADE`; **no foreign key on `edges.target`** (P0 showed even a deferred key fails for edges written before their target, which the slab push does by design; see Decisions recorded); `name_lower` is a plain column written by the client with JS `toLowerCase()` and indexed `COLLATE "C"`, because `lower()` under the C collation is ASCII-only; client-side dedupe of node ids per batch to avoid error 21000; one schema per repo, dropped before its registry row on repo removal.
+## 3. Architecture
 
-Size: about 11.1k production lines (range 11–13k) and 6.8k test lines (range 6–7k).
+```
+ MCP tools / CLI / extraction / resolution        (unchanged, engine-neutral)
+            │
+   GraphStore (read seam)   WriteSink   HydrationSource   TraversalOps     src/storage/remote-graph.ts
+   IRegistryStore           IJobLedger                                     src/storage/registry.ts
+            │
+   src/storage/factory.ts   ← the only runtime importer of concrete stores
+      ┌─────┴───────────────────────────┐
+  Spanner family                  PostgreSQL family
+  SpannerStore                    PostgresStore            src/db/postgres-store.ts
+  RegistryStore, JobLedger        PostgresRegistryStore    src/registry/postgres-registry-store.ts
+                                  PgJobLedger              src/registry/postgres-job-ledger.ts
+                                       │
+                              PgPool / withTxn / withPgRetry   src/db/postgres-client.ts  (only importer of `pg`)
+```
 
-### Alternatives
-- Neptune: rejected, because the data is mostly relational, search is not built in and it is AWS-only.
-- Aurora DSQL: rejected as primary, because of search gaps and transaction row limits; its constraints would also have forced a subset design.
-- Rewrite `JobLedger` over a transaction adapter: rejected as the only phase that can regress Spanner users.
-- Wire up the memory mirror for Postgres: rejected, see below.
+Two facts about the existing code shaped the design:
+1. The read seam `GraphStore` covers about 36 of `SpannerStore`'s roughly 70 public methods. Writing, hydration, the writer fence, and the nine `gql*` traversal operations were reached through the concrete class. So new seams were needed, not just a second `GraphStore`.
+2. `BatchingStore` rejects `gql*` calls if the inner store lacks them, so a second backend must implement all nine or fail at request time.
 
-### Trade-offs
-- The shim stays on at every size, so client startup and memory grow with repo size (O(N)). Above 500k nodes it warns, and users can opt out with `SPANNERCG_NO_SEARCH_SHIM=1`, accepting native-search ranking.
-- Native search ranking will not match Spanner exactly, so the fallback needs its own baselines.
-- Roughly 18k lines in total, mostly tests that prove parity.
-- Postgres needs a network path for every engineer, which Spanner's public IAM API does not.
+### 3.1 The seams (`src/storage/`)
 
-### What can't be undone
-Nothing: all work stays on the branch and Spanner behavior is unchanged until P3 merges, which ships flagged experimental. An index run against a real Postgres creates schemas and rows there; drop the schema to undo it.
+- `remote-graph.ts`: `WriteSink`, `HydrationSource`, `TraversalOps`, and `RemoteGraphStore = Omit<SpannerStore, EngineSpecific> & { dropGraph() }`. They are derived from `SpannerStore` with `Pick`/`Omit`, so they cannot drift from it. `RemoteBackendConfig = SpannerBackendConfig | PostgresBackendConfig`.
+- `registry.ts`: `IRegistryStore`, `IJobLedger`, derived the same way from `RegistryStore` and `JobLedger`.
+- `conformance.ts`: compile-time assertions that the Spanner classes and the PostgreSQL classes satisfy the contracts. (Checked that an impossible assertion fails `tsc`.)
+- `errors.ts`: `isNotFound`, `isAlreadyExists`, `backendCodeOf`. They keep the exact old Spanner gRPC-code semantics (5 and 6) and also recognize mapped PostgreSQL errors through a `grpcCode` field. They replaced raw `5`/`6` checks in `spanner-push.ts`, `drop-repo.ts`, and `bin/codegraph.ts`. `setup/wizard.ts` was left alone because its old check read only `err.code`, and the helper (`grpcCode ?? code`) would not be strictly identical.
+- `factory.ts`: `openGraphStore`, `createGraphStore`, `openOrCreateGraphStore`, `graphNameOf(cfg)`, `openOrCreateRegistry(target) → {store, ledger}`, `openRegistryReader(target)`. It imports `PostgresStore` **statically** (a lazy `require` of a `.ts` file does not resolve under vitest). The `pg` driver itself is still loaded lazily inside `postgres-client.ts`, so Spanner-only runs never load it.
+- `registry/ledger-rules.ts`: the pure decisions extracted from `JobLedger` (`classifyActiveJob`, `isFenced`, `artifactBlocksClaim`, `nextWriterEpoch`). `JobLedger` now calls them and is otherwise untouched; `PgJobLedger` calls the same functions. One rules module, two transaction implementations, which is why the Spanner ledger was not rewritten.
 
-### What's still uncertain
-- Aurora-specific behavior (IAM token expiry in pools, `pg_trgm` install rights) cannot be tested in CI and stays unverified until P0 or P6 runs against a real cluster.
-- Whether Postgres `lower()` under the C collation matches what callers of `getNodesByLowerName` rely on for non-ASCII names (P0).
-- `docs/design/spanner-backend.md` is cited in code comments but is not in the repo, so the original design intent could not be cross-checked.
+Architecture guards (`__tests__/architecture-guards.test.ts`, each shown to fail on a violation):
+1. `src/storage/` imports no database driver, and only `factory.ts` imports a concrete store at runtime.
+2. Only `src/db/postgres-client.ts` imports `pg` or `pg-copy-streams`.
+3. PostgreSQL source files obey PgBouncer transaction-pooling rules: no session `SET` (only `SET LOCAL`), no `set_config()`, no session advisory locks, no `LISTEN`, no `PREPARE`, no named statements.
 
-## Decisions recorded
-1. **Shim above 500k nodes: stays on.** Explore output stays identical to SQLite at every size. Cost: startup time and temp-file size grow with the repo; mitigated by a warning, the P0/P3 measurements and the opt-out env var.
-2. **Foreign key on `edges.target`: no, per the owner's own fallback rule.** The owner chose a deferrable foreign key unless P0 showed it cannot work. P0 showed it cannot (a deferred key still fails at commit for an edge whose target does not exist yet; the push pipeline writes such edges by design). Integrity stays with the push pipeline, as in Spanner.
-3. **All nine `gql*` operations in P3** (about 600 extra lines). Nothing can reject at request time.
+## 4. Engine selection and configuration
 
-## Open items for the owner
-None.
+Engine selection is **environment-only** (a `config.json` engine field is not built).
 
-## Review record
-Council (proposer, then challenger, then proposer rebuttal) replaced the single outside-model read, at the owner's request.
+| Variable | Meaning |
+|---|---|
+| `SPANNERCG_BACKEND=postgres` (or `postgresql`, `pg`) | Force PostgreSQL. Any other non-empty value forces the non-PostgreSQL path. |
+| `SPANNERCG_PG_URL` | `postgres://user:pass@host:port/db?sslmode=...`. Selects PostgreSQL if `SPANNERCG_BACKEND` is unset. |
+| `SPANNERCG_PG_HOST`, `_PORT`, `_DATABASE`, `_USER`, `_SSLMODE`, `_SSL_CA` | Component form. `sslmode` is `disable`, `require` (default), or `verify-full` (`verify-ca` maps to `verify-full`; `prefer`/`allow` map to `require`). |
+| `SPANNERCG_PG_PASSWORD` / `PGPASSWORD` | Password. Precedence: these, then the password embedded in `SPANNERCG_PG_URL`. |
+| `SPANNERCG_PG_REGISTRY_SCHEMA` | Registry schema, default `codegraph_registry`. |
+| `SPANNERCG_PG_SCHEMA` | Pin the graph schema for a process (writer pin). |
+| `SPANNERCG_SKIP_PG_PREFLIGHT=1` | Skip the preflight probe. |
+| `SPANNERCG_NO_SEARCH_SHIM=1`, `SPANNERCG_SHIM_MAX_NODES` | Search shim controls (section 7.3). |
+| `SPANNERCG_PG_PUSH_CONN_BUDGET`, `SPANNERCG_PG_POOL_MAX` | Push connection budget and per-worker pool cap (section 9.3). |
+| `SPANNERCG_PG_GQL_TIMEOUT_MS`, `SPANNERCG_PG_FLOW_MAX_VISITED`, `SPANNERCG_DELETE_CONCURRENCY` | Traversal timeout (default 30 s), flow visited cap (default 500k), delete concurrency (default 6). |
 
-Facts that changed the plan:
-- `memory-mirror.ts` is dead code. Nothing imports it. Attach mode is `SpannerStore` + `SearchShim` + `BatchingStore`. Earlier design discussion in this conversation said the mirror serves traversals for graphs under 500k rows; that was wrong.
-- The seam is wider than `GraphStore` (about 70 methods).
-- `BatchingStore` `gql*` calls reject if the inner store lacks them.
+`src/db/pg-config.ts`:
+- `PgConnectionProfile` = host, port, database, user, sslmode, sslRootCert, registrySchema. It never carries a password; the password is resolved from the environment at connection time, and `redactPgUrl`/`redactSecret` scrub it from logs and errors.
+- `PostgresBackendConfig = { engine: 'postgres', profile, schema }` addresses one graph. `PgRegistryBackendConfig = { engine: 'postgres', profile, repoId }` addresses the registry. The two guards `isPostgresBackendConfig` (requires a string `schema`) and `isPgRegistryTarget` (requires a string `repoId`) each require their own discriminating field. Before this was fixed, a registry target matched the graph guard and the registry opened as Spanner.
+- Identifiers are validated (`assertPgIdentifier`) and quoted (`quotePgIdent`) before reaching SQL.
+- **Graph schema per repo**: the pin `SPANNERCG_PG_SCHEMA`, else `defaultPgSchemaId(repoId)`, else the registry's recorded `graph_database`. `defaultPgSchemaId` gives `cg_<id>` when the repo id is already a plain `[a-z0-9_]` name that fits; anything lossy (slashes, upper case) or over 63 bytes is slugged and gets `_` + 8 hex of sha256, so `a/b` and `a-b` cannot collide.
 
-Challenger findings (19, two BLOCKER and nine MAJOR): all accepted by the proposer, each re-checked against the code (see the Council record in the detailed plan). One caution: a council that accepts everything produced less adversarial tension than ideal. The three items where the two sides did not converge are now settled by the owner (see Decisions recorded); P0 then tested the edge foreign key and ruled it out.
+## 5. Connection layer (`src/db/postgres-client.ts`)
 
-No separate outside-model read was run.
+- **Lazy `pg` load** (`loadPgModule`), replaceable in tests (`__setPgModuleForTests`).
+- **Type parsing** (spike test T1): `int8` is returned by `pg` as a string. Each pool installs its own `getTypeParser`: `int8` to `Number`, throwing `RangeError` beyond 2^53; `timestamptz` to an ISO string. Per pool, not global, so other code in the process is unaffected.
+- **Error mapping** (`mapPgError`): wraps the driver error as `PgBackendError` with `sqlstate`, `transient`, and `connection` flags. A `grpcCode` of 5 (not found) is set for SQLSTATE 3F000, 42P01, 3D000, and 6 (already exists) for 23505, 42P06, 42P07, so `isNotFound`/`isAlreadyExists` work unchanged. The password is redacted from messages. Transient codes: 40001, 40P01, 57P01-03, 53300, 55P03, and class 08; a connection-class failure also covers ECONNRESET, EPIPE, ETIMEDOUT, ECONNREFUSED and "connection terminated" messages.
+- **Retry** (`withPgRetry`): for idempotent work only. Up to 4 attempts, jittered exponential backoff, on transient errors. Ledger code does **not** use the default: after a lost COMMIT acknowledgement the outcome is unknown, so ledger transactions retry only when the code proves the transaction rolled back (`isRolledBackPgCode`: 40001, 40P01).
+- **Transactions** (`PgPool.withTxn`): `BEGIN ISOLATION LEVEL READ COMMITTED` (optionally `READ ONLY`), `SET LOCAL statement_timeout`, COMMIT, ROLLBACK. `PgTxnAbort(value)` rolls back and returns a value (used for "guard said no"). A connection that failed at the connection level is destroyed rather than returned to the pool.
+- **PgBouncer safety**: session `SET search_path` is banned. The spike measured 105 of 200 reads wrong or failing through PgBouncer in transaction pooling mode, versus 0 of 200 direct. Every statement uses schema-qualified names; only `SET LOCAL` appears, inside a transaction. The architecture guard enforces it.
+- **TLS** is built from the profile (`sslConfig`): `disable`, `require` (no certificate verification), `verify-full` (with optional CA file).
+
+Schema bootstrap (`src/db/pg-schema.ts`): `bootstrapPgSchema(pool, schema, component, version, ddl)` runs in one transaction under `pg_advisory_xact_lock(hashtext('spannercg:<schema>'))`, creates the schema, checks `schema_versions`, and applies the DDL only when the stored version is older. The transaction-scoped advisory lock is PgBouncer-safe (a session lock is not). It is idempotent and safe under concurrent callers. `pgSchemaReady` is a read-only probe. `grantPgReader` grants read access to a role.
+
+Preflight (`src/db/pg-preflight.ts`): checks connectivity, server version is at least 15, `CREATE` privilege on the database, and whether the schema exists and already carries a graph (`project_metadata` has a `schema_version` key). `pgConnectionHint` turns failures into actionable text. Authentication failures are classified by message first, because PgBouncer reports a bad password as `08P01 "SASL authentication failed"` rather than `28P01`; without that, a wrong password looked like "cannot reach the server".
+
+## 6. Schema design
+
+All DDL: `src/db/schema.postgres.sql` (graph) and `src/registry/schema.registry.postgres.sql` (registry). Both are copied into `dist/` by `copy-assets`. One schema per repo for the graph; one shared registry schema.
+
+### 6.1 Graph tables
+
+`files`, `file_contents` (cascades from `files`), `nodes`, `edges`, `unresolved_refs`, `name_segment_vocab`, `project_metadata`, `schema_versions`. Index set: `nodes(name)`, `nodes(qualified_name)`, `nodes(file_path, start_line)`, `nodes(name_lower)`, `edges(target, kind) INCLUDE (source, line_key, col_key)`, `unresolved_refs(file_path)`, and a partial index `unresolved_refs(name_tail) WHERE status='failed'`. Primary keys: `nodes(id)`, `edges(source, target, kind, line_key, col_key)`, `files(path)`.
+
+### 6.2 Rules and the evidence behind each
+
+| Rule | Why (measured in the spike unless noted) |
+|---|---|
+| `COLLATE "C"` on every key and ordering column | `COLLATE "C"` equals UTF-8 byte order; the default collation does not, and JS `<` differs from byte order above U+FFFF. SpannerCG relies on a canonical edge ordering contract, so byte order is required. The parity suite carries a byte-order fixture (emoji, U+E000, U+FF5E). |
+| `name_lower` is a plain column written by the client with JS `toLowerCase()`, indexed `COLLATE "C"` | `lower(x COLLATE "C")` matched JS on only 3 of 9 non-ASCII samples (ASCII-only). Lookups already use `toLowerCase()`, so the client writes the same function. |
+| Indexed text clamped to 2000 bytes (names, qualified names, paths) | The btree row limit is 2704 bytes; text of 2700 fails with 54000. `INCLUDE` columns count toward it. 2000 leaves margin. (Spanner uses 4000 for qualified names.) |
+| `edges.source REFERENCES nodes ON DELETE CASCADE` | Analogue of Spanner's interleave: an edge whose source is missing is rejected; deleting a node removes its outgoing edges. Verified by test. |
+| **No foreign key on `edges.target`** | Even `DEFERRABLE INITIALLY DEFERRED` rejects at commit an edge whose target is not there yet (23503). The slab push (`spanner-push.ts:312-314`) writes edges per slab and states targets are not enforced, and sharded workers push disjoint files, so edges routinely land before their targets. A foreign key would need a two-pass push and a fully ordered multi-process push. It also cost 15 to 30 percent on insert at 1M edges. Integrity stays in the push pipeline, as on Spanner. |
+| Keyset pagination, never OFFSET or cursors | 2M rows scan in 10 to 11 s (about 190k rows/s) direct and through PgBouncer with 20k-row pages. No long transaction, PgBouncer-safe. |
+| One schema per repo, dropped before its registry row | Isolation and cheap removal. `dropGraph` is `DROP SCHEMA IF EXISTS … CASCADE`, so a second drop is a no-op, not an error. |
+| `unresolved_refs.ref_id uuid`, with a per-tuple duplicate ordinal when building ids | Repeated identical references stay distinct rows without colliding. |
+| NUL (U+0000) policy | PostgreSQL text cannot hold NUL. NUL is stripped from node text, refs, and metadata JSON (`noNul`). A file body containing NUL is **not stored at all** (never altered), so a stored body is exact or absent and the source provider falls back to disk. |
+
+### 6.3 Registry tables
+
+`repos` (repo id, remote, branch, `graph_database` = the graph schema name for this engine, languages `text[]`, head sha, extractor version, `artifact_policy`, `writer_epoch`, `active_job_id`, `updated_at`), `registry_files`, `symbol_defs`, `symbol_refs` (with `defs_by_symbol` and `refs_by_symbol` covering indexes for cross-repo lookup by `symbol_hash bytea`), `index_jobs`, `job_planned_files`, `job_events`, `schema_versions`. Child tables cascade from `repos`/`index_jobs`. Timestamps use `clock_timestamp()` (wall time inside a transaction), which the heartbeat age arithmetic needs.
+
+## 7. `PostgresStore` (`src/db/postgres-store.ts`)
+
+`PostgresStore` implements `RemoteGraphStore`: open/create/openOrCreate, `dropGraph`, `close`, all `GraphStore` reads, the write sink, hydration, writer fence, and the nine `gql*` operations. Row types and mappers live in `src/db/remote-rows.ts`, a pure move out of `spanner-store.ts` shared by both engines (checked line by line; Spanner behavior unchanged).
+
+### 7.1 Reads
+
+Point and batch lookups by id, name, lower name, qualified name, file; incoming and outgoing edges with kind filters; neighbor joins (`getEdgesAndNeighbors`); `findEdgesBetweenNodes`; file records and stored bodies; SCIP coverage probes; stats, top call targets, dominant file, routing manifest, unresolved-ref counts; vocabulary queries (`getSegmentNameCounts`, co-occurrence, names for a segment). Large `IN` lists use `= ANY($1::text[])`. Result ordering follows the same canonical order as SQLite, enforced by `COLLATE "C"` plus explicit `ORDER BY`. Derived values (stats, dominant file, name cache) are memoized and cleared by `invalidate()` on every write.
+
+### 7.2 Writes
+
+- **Unit of work**: `storeFileBundles(bundles)` writes in groups of up to 200 files per transaction (`BUNDLES_PER_TXN`), statements of up to 2000 rows (`WRITE_CHUNK`), via `INSERT … SELECT * FROM unnest($1::t[], …) ORDER BY 1 ON CONFLICT … DO UPDATE`.
+- **Order inside the transaction**: nodes, vocabulary, refs, edges, then the `files` marker row last. The group is atomic, so a crash leaves all or none of a group. The marker-last order is kept as belt and braces, because `files` is what the planner reads to decide a file is done.
+- **Idempotent upserts**: every `DO UPDATE` carries `WHERE (cols) IS DISTINCT FROM (EXCLUDED.cols)` with `updated_at` excluded, so an unchanged re-push writes **no new tuples** (verified through `ctid`/`xmin`).
+- **Deadlock avoidance**: each statement's `unnest` rows are sorted (`ORDER BY 1, 2, …` on the primary key), so concurrent writers take row locks in a consistent order. Measured: 0 server-detected deadlocks (`pg_stat_database.deadlocks`) with six concurrent writers on overlapping vocabulary rows, on PG 15 direct and behind PgBouncer. `withPgRetry` still covers 40P01.
+- **Client-side dedupe** inside each batch (`dedupeLast`) by node id, vocabulary pair, ref id, edge identity, and file path. Without it, one statement hitting the same key twice fails with SQLSTATE 21000.
+- **`deleteFiles(paths)`**: in chunks of 500 paths, one transaction per chunk, run on the pool with bounded concurrency (default 6): incoming edges to the files' nodes, refs, nodes (outgoing edges cascade), then `files` (bodies cascade). The deletes are idempotent, so a deadlock between chunks sharing a cross-chunk edge is retried.
+- `insertEdges`, `getUnresolvedRefs`, `deleteRefsByIds`, `markRefsFailedByIds`, `putFileContents` (bodies, hash-checked) complete the sink.
+- `dumpGraphForVerification()` returns canonical sorted node and edge lines for byte comparison with SQLite (a subquery with `COLLATE "C"` and `NULLS FIRST`, matching SQLite ordering; an earlier version used an alias inside an expression and raised "column src does not exist").
+
+### 7.3 Search
+
+- **The in-memory `SearchShim` answers search at every repo size.** It is the same FTS5-backed index attach mode already uses for Spanner, built from a keyset scan of `nodes` (`startSearchShim`, `fetchAllNodeRows`, pages of 5000), so results are identical to SQLite. It is rebuilt after any write (`invalidate`).
+- `SPANNERCG_SHIM_MAX_NODES` (default 500,000) only triggers a **warning** above the threshold. The shim is never switched off by size, which is the owner's decision (explore output must be identical to SQLite at every size). *Correction to the earlier plan text:* the plan said that above the threshold the shim would stream into a temp-file SQLite index. The implementation builds the same in-memory index and warns; startup time and memory grow with node count. Streaming to a temp file was not built.
+- If the build throws, the store logs the reason and falls back to server-side search.
+- **Fallback search** (`SPANNERCG_NO_SEARCH_SHIM=1` or no FTS5 runtime): `LIKE`, then a fuzzy stage. There is no full-text stage yet, so exact FTS5 parity is asserted only with the shim, and the one parity test that needs it is skipped when the shim is disabled. Native `tsvector`/`pg_trgm` search is future work (section 14). Spike notes for it: `to_tsvector('simple')` splits `foo_bar` but not `camelCase`, so it must reuse the repo's own identifier segmentation; tsvector errors above 1 MB (use `left()`); `pg_trgm` installs on stock PG 17 but Aurora/RDS availability is unverified.
+
+### 7.4 The nine `gql*` traversal operations
+
+All nine exist; `BatchingStore` no longer rejects.
+
+| Operation | Implementation |
+|---|---|
+| `gqlNeighborhoodIds`, `gqlNeighborhoodIdsMulti` | One six-leg `UNION` over `edges` and `nodes` (out, in, out-out, in-in, out-in, in-out), degrading to the anchors on error like the per-leg catch it replaces. |
+| `gqlDirectedClosureIds` | `WITH RECURSIVE` with a depth bound, run in a read-only transaction with `statement_timeout` (`SPANNERCG_PG_GQL_TIMEOUT_MS`, default 30 s). `UNION` (not `UNION ALL`) terminates on cycles. |
+| `gqlFlowWitnesses`, `gqlFlowWitnessesMulti` | Client-side level-batched BFS over `calls` edges, at most 7 hops and a visited cap (`SPANNERCG_PG_FLOW_MAX_VISITED`), one batched query per depth for all active seeds. |
+| `gqlSupertypeImplCounts`, `gqlImplementerCounts` | Aggregates over `implements`/`extends` edges. |
+| `gqlSynthEdges`, `gqlHeuristicTouchIds` | Heuristic-provenance edge selects with deterministic ordering and a limit. |
+
+A recursive-CTE version of the flow witnesses is not built; the BFS is the shipped implementation.
+
+### 7.5 Metadata and the writer fence
+
+- `casMetadata(key, next, allow)`: compare-and-set in one transaction. It inserts the real next value with `ON CONFLICT DO NOTHING` first; if it inserted, its own uncommitted row holds the key lock and `allow(null)` decides (reject rolls back and the row vanishes); otherwise the existing row is locked `FOR UPDATE` and `allow(current)` decides. Racing calls serialize on the key and exactly one `allow(old)` view wins.
+- `stampMetadataAtomic(entries, guard?)`: atomic multi-key upsert (keys sorted for lock order), optionally guarded by a predicate over another key read `FOR SHARE`, so a concurrent `casMetadata` on that key waits for this transaction.
+
+## 8. Registry and job ledger
+
+### 8.1 `PostgresRegistryStore`
+Implements `IRegistryStore`: `ensureRepo`, `getRepo`, `listRepos`, `getRepoHeadSha`, `listRecentJobs`, `getJobEvents`, `getRegistryFiles`, `getExistingSymbolKeys`, `pushFileBundles` (file fingerprints, symbol defs, symbol refs), `purgeRepo`, `countRepoData`, `lookupSymbol` (cross-repo, by `symbol_hash`), `dropDatabase`, `close`. Writes use the same unnest/upsert style as the graph store.
+
+### 8.2 `PgJobLedger` (`IJobLedger`)
+Every state change is **fenced**: one transaction takes `SELECT … FROM repos WHERE repo_id = $1 FOR UPDATE`, reads the job and `writer_epoch`, applies `isFenced`, and mutates only if still the live writer. This is what a Spanner read-write transaction gave for free.
+
+- **`claim`**: locks the repo row; refuses when the artifact policy blocks it (`artifact-required`); classifies the active job with `classifyActiveJob` as `adopt` (same job id, resume), `writer-active` (fresh heartbeat, refuse), or `stale-takeover` (heartbeat older than the TTL). A takeover marks the old job `ABANDONED`, records an event, and returns the old job's planned files as `plannedHeal`. Then it computes the next epoch, inserts the new job as `PENDING`, and bumps `writer_epoch` and `active_job_id`. The spike confirmed exactly one winner among 30 parallel claimers.
+- `transition`, `heartbeat`, `persistPlannedFiles`, `fail`, `commitPoint`, `fastForwardEpoch`: all through the same fenced `predicated(...)` helper.
+- **Ambiguous COMMIT**: a lost acknowledgement leaves the outcome unknown. Each fenced operation takes a `landed` probe (`jobReached(handle, states)`) that re-reads the job's state and epoch on a fresh connection and treats "reached the target state under my epoch" as success. A real zombie writer still gets `false`; a landed write is never reported as fenced; no duplicate events. Tested by fault injection (`__setAfterCommitHookForTests`, which simulates a committed transaction whose ack is lost; it models the client's view, not a killed backend or proxy cut).
+- **Retention**: a best-effort sweep deletes jobs older than 90 days after a claim, outside the fenced section, and never fails a claim.
+
+### 8.3 Fence choices
+`FOR UPDATE` on the repo row plus `FOR SHARE` guards in the same transaction, not `SERIALIZABLE`. The spike showed the predicated `UPDATE … WHERE epoch = 0` also yields exactly one winner under READ COMMITTED (it re-checks the predicate after the lock wait), and a serializable conflict gives 40001, which is in the retry set.
+
+## 9. Push pipeline on PostgreSQL
+
+### 9.1 Writer target resolution (`src/db/attach-resolver.ts`)
+`WriterTarget.cfg` is a `RemoteBackendConfig`. `resolvePgWriterTargetSync` yields the PostgreSQL target (pin `SPANNERCG_PG_SCHEMA`, else `defaultPgSchemaId(repoId)`; source `machine`). The async `resolveWriterTarget` upgrades it from the PostgreSQL registry's recorded `graph_database` via `listRepos`. `resolveRegistryTarget` returns `RegistryBackendConfig | PgRegistryBackendConfig`. `hasSpannerBackend()` follows from this.
+
+### 9.2 `pushToSpanner` in `src/index.ts` (engine-neutral)
+Opens the graph store, registry store, and ledger through the factory (`openOrCreateGraphStore`, `openOrCreateRegistry`, `graphNameOf`). The claimed-job path is unchanged code now running over `IRegistryStore`/`IJobLedger`: ledger claim, graph fence (`stampMetadataAtomic`), plan persistence, takeover healing of the old job's planned files, slab push through `WriteSink`, `pushRegistry`, then `commitPoint`. A crash at any step leaves a state the next run heals, using the existing `testSeam` crash points (`SPANNERCG_TEST_CRASH_AT`). When PostgreSQL is selected but nothing is configured, a PostgreSQL-specific "No PostgreSQL backend configured" message is shown.
+
+Semantics preserved from Spanner:
+- Source bodies are stored only when opted in on that run (`--store-source`, `SPANNERCG_STORE_SOURCE`, or committed config). A `sync` without the flag drops stored bodies.
+- `--quiet` index pushes only in stateless (`--no-local-state`) mode, which a pinned target selects by default.
+
+### 9.3 Multi-process push
+`pushGraphToSpannerAuto` (`spanner-push-auto.ts`) shards by row volume and forks workers (`spanner-push-worker.ts`). Worker protocol, selected by `SPANNERCG_PUSHW_ENGINE=postgres`:
+- `SPANNERCG_PUSHW_PROFILE`: the connection profile as JSON (`serializePgWorkerProfile`), **never** the password. The child inherits `SPANNERCG_PG_PASSWORD`/`PGPASSWORD`/`SPANNERCG_PG_URL` from its environment. `parsePgWorkerProfile` validates it and rejects missing, malformed, or invalid-port input.
+- `SPANNERCG_PUSHW_DATABASE`: the graph schema.
+- `SPANNERCG_PG_POOL_MAX`: per-worker pool cap. `pgPoolMaxPerWorker(workers, budget)` = `max(1, floor(budget / (workers + 1)))` with budget `SPANNERCG_PG_PUSH_CONN_BUDGET` (default 32, below a stock `max_connections` of 100), so the parent and all workers together stay inside the budget.
+- The worker opens its store through `openGraphStore(target)`. With `ENGINE` unset it runs the unchanged Spanner protocol.
+- Failure handling: a failed worker is re-queued and replaced up to a respawn budget; exhausting it rejects the push ("respawn budget is exhausted"), and a clean re-run self-heals.
+
+Note: `pushGraphToSpannerAuto` has no caller outside its own module; the production push (`pushToSpanner`) runs in-process, as for Spanner. Workers are reachable only through that function. Wiring it in would change Spanner behavior and is not part of this work.
+
+### 9.4 Hydration and stateless sync
+`sync --no-local-state` opens the store through the factory and hydrates the local SQLite working copy from the remote through `HydrationSource`, then syncs and pushes. Engine-conditional message text ("Hydrated from ${engineName}:", "Spanner database" versus "PostgreSQL graph schema") keeps Spanner output byte-identical, which an Omni test asserts on.
+
+## 10. Serve, attach, and CLI wiring
+
+- `CodeGraph.openAttachedFromConfig` accepts either engine; a PostgreSQL-specific "no graph yet" message. `CodeGraph.isRemoteServing()` is a plain predicate, separate from traversal capability (`getRemoteGraphOps()`).
+- `src/mcp/repo-router.ts` and `engine.ts`: `RepoRouter` accepts a PostgreSQL registry; `resolveRouterRegistry` is used by `engine.ts` and the CLI router. Attach resolves by repo identity through the registry, or by the schema pin.
+- `src/context/index.ts` is typed as `RemoteGraphStore` (no `SpannerStore` cast). `drop-repo.ts` takes a structural `DropGraphHandle`, and `graphOpener`/`graphCreator` accept either engine; the graph schema is dropped before its registry row.
+- `src/bin/codegraph.ts`: PostgreSQL error hints (`pgConnectionHint`) instead of Spanner classification; `shouldDefaultNoLocalState` is true for a PostgreSQL pin (`SPANNERCG_PG_SCHEMA` plus coordinates); `indexPreflight` has a PostgreSQL bind block (`backendLabel()`, `defaultPgSchemaId`); the "repo already registered" gate uses `openRegistryReader`; stateless sync uses `openGraphStore`/`graphNameOf`.
+
+## 11. Source change map
+
+New files
+
+| File | Purpose |
+|---|---|
+| `src/storage/{remote-graph,registry,conformance,errors,factory}.ts` | Seams, compile-time conformance, error abstraction, the one concrete-store importer |
+| `src/registry/ledger-rules.ts` | Pure ledger decisions shared by both engines |
+| `src/db/pg-config.ts` | Profile, URL parsing, selection, redaction, identifier rules, worker profile, pool budget |
+| `src/db/postgres-client.ts` | Pool, transactions, retry, error mapping (only `pg` importer) |
+| `src/db/pg-schema.ts` | Idempotent schema bootstrap, readiness probe, reader grants |
+| `src/db/pg-preflight.ts` | Connectivity/version/privilege/graph-presence checks and hints |
+| `src/db/postgres-store.ts` | The graph backend (about 1700 lines) |
+| `src/db/remote-rows.ts` | Engine-neutral row types and mappers (moved from `spanner-store.ts`) |
+| `src/db/schema.postgres.sql`, `src/registry/schema.registry.postgres.sql` | DDL |
+| `src/registry/postgres-registry-store.ts`, `postgres-job-ledger.ts` | Registry and ledger |
+| `scripts/ci/pg-start.sh`, `scripts/ci/pg-gate.cjs` | CI database start (PG 15/17, direct or PgBouncer) and the anti-false-green gate |
+
+Modified files that touch Spanner-family code (type or branch additions; behavior unchanged)
+
+| File | Change |
+|---|---|
+| `src/db/spanner-store.ts` | Row types/mappers moved to `remote-rows.ts`; `dropGraph()` alias |
+| `src/db/spanner-push.ts`, `spanner-hydrate.ts` | Retyped to `WriteSink`/`HydrationSource`; raw `5`/`6` checks use `storage/errors` |
+| `src/registry/job-ledger.ts` | Calls `ledger-rules.ts`; transaction code untouched |
+| `src/registry/registry-push.ts`, `drop-repo.ts` | Retyped to `IRegistryStore`; `drop-repo` takes `DropGraphHandle` |
+| `src/db/spanner-push-auto.ts`, `spanner-push-worker.ts` | Engine-aware worker env/profile; default protocol unchanged |
+| `src/db/attach-resolver.ts` | PostgreSQL branch for writer and registry targets |
+| `src/index.ts`, `src/bin/codegraph.ts`, `src/context/index.ts`, `src/mcp/{engine,repo-router,tools}.ts` | Factory use, `RemoteGraphStore` typing, PostgreSQL hints and wiring |
+| `package.json` | `pg` and `pg-copy-streams` dependencies (+ `@types`); `copy-assets` copies both PostgreSQL DDL files |
+| `.github/workflows/ci.yml` | `pg-integration` job (section 12.3) |
+
+`pg-copy-streams` is installed but unused (reserved for a COPY fast path, section 14). `pg` is a regular dependency, loaded lazily; the bundle build uses `npm ci --omit=dev`.
+
+## 12. Tests
+
+### 12.1 Design principles
+- **Oracle-based.** PostgreSQL behavior is compared against the existing implementation (local SQLite index, JS reference traversals) wherever an oracle exists, not against hand-written expectations.
+- **Skip-safe locally, fail-closed in CI.** PostgreSQL suites use `describe.runIf` on `SPANNERCG_PG_TEST_URL` (helper `__tests__/helpers/pg-test-env.ts`). With no database they skip; in CI `SPANNERCG_PG_REQUIRED=1` plus `pg-gate.cjs` fail the job if any assertion in an expected `*-pg.test.ts` file is not "passed", so a skipped suite cannot go green.
+- **Same tests across topologies**: PG 15 and PG 17, direct and through PgBouncer (transaction pooling, pool size 4).
+- Existing Spanner/Omni tests are not modified. The only edited test file is `architecture-guards.test.ts` (new guards added).
+
+### 12.2 Suites
+
+No database needed
+
+| Suite | Proves |
+|---|---|
+| `ledger-rules.test.ts` (15) | Pure ledger rules, including equivalence to a literal copy of the original inline Spanner logic over a grid of inputs |
+| `storage-errors.test.ts` (3) | Error helpers keep the old Spanner semantics |
+| `pg-config.test.ts` (8) | URL parsing, selection, redaction, identifier rules, schema id hashing |
+| `postgres-client.test.ts` (6) | Type parsing, retry classes, error mapping, using a fake `pg` module |
+| `architecture-guards.test.ts` (3 added) | Storage/driver import rules; PgBouncer-safety lint |
+| `postgres-workers-pg.test.ts`, first 3 tests | Worker profile round trip without a password, invalid-profile errors, pool sizing (no DB) |
+
+Registry and ledger
+
+| Suite | Proves |
+|---|---|
+| `registry-ledger-pg` (4) | Claim, adopt, takeover, heartbeat, fence, commit; 30 parallel claimers give exactly one winner; lost-COMMIT-ack fault injection (no landed write reported as fenced, a zombie gets `false`, no duplicate events) |
+| `registry-data-plane-pg` (6) | Repo registration, file/symbol/ref bundles, cross-repo symbol lookup, purge, counts |
+| `registry-chaos-pg` (seeded; 5 by default, 25 in CI) | Randomized interleavings of ledger operations preserve the invariants |
+
+Graph store
+
+| Suite | Proves |
+|---|---|
+| `postgres-store-pg` (23) | Bootstrap, writes, reads, NUL policy, clamp, FK behavior, `ctid`/`xmin` no-op re-push, CAS and stamp semantics, byte-order fixture, deletes |
+| `postgres-store-parity-pg` (17) | `GraphTraverser` and SEARCH/SCORE port equal SQLite; all nine `gql*` operations equal a JS oracle on seeded random graphs with cycles, parallel and dangling edges. With the shim disabled: 16 pass, 1 skipped (the FTS5-parity test) |
+| `postgres-attach-pg` (9) | Attach by schema pin and by registry identity, preflight hints, router, per-request memo reset |
+
+Push pipeline and CLI
+
+| Suite | Proves |
+|---|---|
+| `postgres-journey-pg` (6) | In-process index, claimed push, attach, `explore` equals local SQLite for three queries; registry records a DONE job; unchanged re-push is a no-op; an edit re-pushes one file and restores cross-file fan-in edges; delete removes the file and incoming edges; node/edge totals equal |
+| `postgres-push-pg` (6) | Stateless hydrate then sync then push equals a from-scratch index (shifted file, parked ref via retry queue, deleted file, supertype family); six concurrent writers with overlapping vocabulary rows (0 deadlocks); concurrent delete and store on disjoint files; push interrupted before slab 2 then re-push converges to the golden index; 100k node + 100k edge throughput smoke |
+| `postgres-workers-pg` (5) | Real forked workers split by row volume and converge to the oracle; a transient worker failure respawns; a permanent failure rejects with "respawn budget is exhausted" then self-heals; a push process killed with SIGKILL after slab 4 leaves a re-diffable remainder and the re-push moves exactly the rest. Needs `dist/` |
+| `postgres-cli-pg` (6) | The real built CLI: `index --store-source`; the registry records the repo and a DONE job; a reader with no checkout attaches via the registry and reads the byte-identical body; a second `index` is refused; `sync --quiet --store-source` pushes an edit; default `index` stores symbols only |
+| `postgres-scip-pg` (3) | `sync --scip` writer loop leaves exactly one fresh SCIP edge; an artifact-only refresh re-pushes exactly the covered file; the run-level SCIP guard sees remote coverage |
+| `postgres-shard-pg` (1) | Three concurrent disjoint shards equal a single push; rerun is a no-op; an incremental rename stays shard-owned |
+| `registry-chaos-graph-pg` (1, seeded) | The real CLI `sync` is crashed at seeded random points (after-claim, after-plan, graph-slab, between-pushes, registry-request, before-commit); every round heals and a follow-up is a no-op; the remote graph equals the local one. `SPANNERCG_PG_GRAPH_CHAOS_RUNS` (default 4, CI 8), `SPANNERCG_PG_CHAOS_SEED` |
+
+### 12.3 CI (`.github/workflows/ci.yml`, job `pg-integration`)
+Matrix: PG 15 and 17 by direct and PgBouncer. Steps: `npm ci`, `npm run build` (workers and CLI tests use `dist/`), start the database (`pg-start.sh`, URL masked), run all `*-pg.test.ts` sequentially excluding the two chaos suites, `pg-gate.cjs deterministic`, then the chaos step (ledger chaos with 25 seeds plus 8 graph chaos rounds) and `pg-gate.cjs chaos`. The gate treats every file matching `/chaos/` as chaos mode.
+
+### 12.4 Test cases deliberately not ported
+- `batched-ref-cleanup`: a backend-independent resolver test over local SQLite; nothing to port.
+- `batchwrite-idempotency`, `-byte-cap`, `-recovery`: they test Spanner BatchWrite mutation groups. The PostgreSQL equivalents are the `ctid`/`xmin` no-op test, the duplicate-id handling, the interrupted-push test, and the SIGKILL test.
+- Not yet ported: the cross-repo PostgreSQL variants of `cross-repo-*`, `cli-cross-repo`, `multi-repo-explore` (the `*-omni` suites), a real server-side lock-holding test for the `stampMetadataAtomic` `FOR SHARE` guard (the current test checks ordering), and a `delete-files-concurrent` port beyond the concurrent delete-and-store test.
+
+## 13. Verification results
+
+| Check | Result |
+|---|---|
+| `tsc --noEmit` | Clean throughout |
+| All PostgreSQL suites | Pass on PG 15, PG 17, and behind PgBouncer |
+| Deterministic CI gate run locally as CI runs it | 11 suite files, 86 tests, passes on PG 15 direct and behind PgBouncer |
+| Chaos gate | 26 tests pass (ledger chaos 25 seeds + graph chaos 8 rounds); graph chaos also 12 rounds on PG 15 direct and behind PgBouncer |
+| Full suite (PG 15 env) | 3041 passed, 1 failed, 300 skipped. The failure is `daemon-socket-fallback`, which also fails on clean `main`. `mcp-initialize` and `watcher.test.ts` each failed once in an earlier full run under load and pass alone |
+| Deadlocks | 0 server-detected with six concurrent writers (so the retry path itself was not exercised on the graph write path) |
+| Push throughput (opt-in perf smoke, `SPANNERCG_PG_PERF=1`) | 100k nodes + 100k edges: first push 3.3 s (about 60k rows/s), unchanged re-push 2.1 s. Local container on loopback, not a network or Aurora number; no Spanner Omni baseline measured |
+
+Not verified
+- The Omni suites (they need a Spanner Omni container that does not run on this arm64 machine). Spanner changes are type and branch additions, and Spanner-visible text is unchanged, but only Omni CI can confirm it.
+- Aurora/RDS specifics (IAM auth token expiry in pools, `pg_trgm` install rights), real TLS, network latency beyond loopback.
+- Shim startup time and memory at 500k, 1M, and 2M nodes (the fetch alone is about 11 s at 2M nodes; FTS5 build time and temp-file size were not measured).
+
+## 14. Known gaps and roadmap
+
+| Item | State |
+|---|---|
+| Native `tsvector`/`pg_trgm` search, fallback only, never auto-selected over the shim, using the repo's own segmentation, with `left()` truncation | Not built |
+| Recursive-CTE version of the flow witnesses | Not built; BFS ships |
+| `setup`/`connect --backend postgres`, `cg_reader`/`cg_writer` roles and grants documentation, config redaction, a `config.json` engine field, user docs | Not built (the reader grant helper exists) |
+| `portal/collect.ts` and the search-store openers still call the Spanner store directly; `memory-mirror.ts` is dead code | Open |
+| COPY fast path and an optional transaction-granular fence | Deferred; unnest meets the measured baseline |
+| Wire multi-process workers into the production `pushToSpanner` path | Not done (changes Spanner behavior) |
+| Shim memory/startup measurements, cross-repo test ports, real lock-holding test for the stamp guard | Open |
+| Managed AWS offering (Terraform, IAM-token auth, query gateway) | Out of scope |
+
+## 15. Decision log
+
+1. **Native PostgreSQL 15+, no common-denominator subset.** Owner decision.
+2. **Seams first, no behavior change.** Neutral interfaces were added before any PostgreSQL code so Spanner could not regress.
+3. **Do not rewrite `JobLedger`.** Extract pure rules; add a separate `PgJobLedger`.
+4. **Search shim stays on at every size.** Owner decision. Cost: startup and memory grow with node count; a warning above 500k, `SPANNERCG_NO_SEARCH_SHIM=1` opts out.
+5. **No foreign key on `edges.target`.** The owner's rule was "deferrable foreign key unless the spike shows it cannot work"; the spike showed it cannot.
+6. **All nine `gql*` operations built.** Owner decision; about 600 lines; nothing can reject at request time.
+7. **`FOR UPDATE`/`FOR SHARE` fences, not `SERIALIZABLE`**; ledger retry only on proven rollback; outcome probe after a lost ack.
+8. **PgBouncer safety by construction**: schema-qualified names, `SET LOCAL` only, transaction-scoped advisory locks, enforced by a lint and a CI leg through a real PgBouncer.
+9. **Engine selection through the environment only**, so no Spanner config can accidentally select PostgreSQL.
+10. **`edges.source` cascades, `edges.target` does not**, mirroring Spanner's interleave.
+11. **Passwords never serialize** (profiles, worker env, logs).
+12. **Spanner-visible text stays byte-identical**; PostgreSQL gets engine-conditional strings.
+13. **The `pg` driver is a regular, lazily loaded dependency.**
+
+## Appendix A: how the design was reviewed
+A proposer agent wrote the plan; a challenger agent attacked it against the code (19 findings: two blockers, nine major), all accepted and re-checked. Facts that changed the plan: `memory-mirror.ts` is dead code (attach mode is `SpannerStore` + `SearchShim` + `BatchingStore`); the seam is wider than `GraphStore`; `BatchingStore` rejects `gql*` when the inner store lacks them. No separate outside-model read was run. A council that accepts every finding produces less adversarial tension than ideal; the three points where the sides did not converge (shim size, edge foreign key, scope of the traversal operations) were settled by the owner and by the spike.
+
+## Appendix B: the spike
+A throwaway spike ran on 2026-12-27 against PostgreSQL 15 (200k rows), PostgreSQL 17.12 direct (2M rows), and PostgreSQL 17.12 behind PgBouncer in transaction pooling mode (2M rows), in Docker on Colima with the Node `pg` client. Script: `postgres-backend/spike/spike.js`. Its findings are folded into sections 5 to 8 (type parsing; `COPY` into a temp table inside a transaction works through PgBouncer; session `SET` breaks under PgBouncer while `SET LOCAL` and schema-qualified names work; `FOR UPDATE` and predicated `UPDATE` each give one winner; a serializable conflict gives 40001; collation and `lower()` behavior; btree size limit; edge foreign key; keyset throughput; tsvector and `pg_trgm`). One spike bug (a 32-bit overflow in the edge generator) was fixed and the edge test rerun on all targets.
