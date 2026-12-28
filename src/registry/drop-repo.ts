@@ -22,7 +22,8 @@
  * in depth, not just prompt-layer politeness.
  */
 
-import { RegistryStore } from './registry-store';
+import type { IRegistryStore } from '../storage/registry';
+import { isNotFound, isAlreadyExists } from '../storage/errors';
 import { SpannerStore } from '../db/spanner-store';
 import type { SpannerBackendConfig } from '../db/spanner-config';
 import { removeConfigKeys } from '../project-config';
@@ -48,7 +49,7 @@ export interface DropPlan {
 }
 
 export async function planDropRepo(
-  reg: RegistryStore,
+  reg: IRegistryStore,
   repoId: string,
   opts?: { localGraphDatabase?: string | null; nowMs?: number }
 ): Promise<DropPlan> {
@@ -81,7 +82,7 @@ export interface DropResult {
 }
 
 export async function executeDropRepo(deps: {
-  reg: RegistryStore;
+  reg: IRegistryStore;
   /** Opens the graph store for the plan's database; injected so tests fake it. */
   openGraph: (database: string) => Promise<SpannerStore>;
   /** CREATES the graph database — used only to verify the drop actually
@@ -131,8 +132,7 @@ export async function executeDropRepo(deps: {
       graphDatabase = 'dropped';
       onProgress?.('graph', `database ${plan.graphDatabase} dropped`);
     } catch (err) {
-      const code = (err as { grpcCode?: number; code?: number }).grpcCode ?? (err as { code?: number }).code;
-      if (code === 5) {
+      if (isNotFound(err)) {
         graphDatabase = 'not-found';
         onProgress?.('graph', `database ${plan.graphDatabase} already gone`);
       } else {
@@ -161,8 +161,6 @@ export async function executeDropRepo(deps: {
     //      swallowing its CreateDatabase). Leaving the verified-empty shell
     //      guarantees zero pending lazy teardown and converges immediately.
     if (graphDatabase === 'dropped') {
-      const grpcCode = (err: unknown): number | undefined =>
-        (err as { grpcCode?: number; code?: number }).grpcCode ?? (err as { code?: number }).code;
       const meta = (s: SpannerStore) => s as unknown as { getMetadata(k: string): Promise<string | null> };
       const waitNameGone = async (): Promise<void> => {
         for (let i = 0; i < 20; i++) {
@@ -171,7 +169,7 @@ export async function executeDropRepo(deps: {
             await meta(probe).getMetadata('schema_version');
           } catch (err) {
             await probe.close().catch(() => undefined);
-            if (grpcCode(err) === 5) return; // gone
+            if (isNotFound(err)) return; // gone
             throw err;
           }
           await probe.close().catch(() => undefined);
@@ -186,7 +184,7 @@ export async function executeDropRepo(deps: {
           try {
             probe = await deps.createGraph(plan.graphDatabase);
           } catch (err) {
-            if (grpcCode(err) === 6) { probe = await deps.openGraph(plan.graphDatabase); }
+            if (isAlreadyExists(err)) { probe = await deps.openGraph(plan.graphDatabase); }
             else { await new Promise((r) => setTimeout(r, 750)); continue; } // swallowed create — retry
           }
           let residue: string | null;
@@ -200,7 +198,7 @@ export async function executeDropRepo(deps: {
             }
           } catch (err) {
             await probe.close().catch(() => undefined);
-            if (grpcCode(err) === 5) { await new Promise((r) => setTimeout(r, 750)); continue; } // create swallowed by the teardown
+            if (isNotFound(err)) { await new Promise((r) => setTimeout(r, 750)); continue; } // create swallowed by the teardown
             throw err;
           }
           if (residue === null) {

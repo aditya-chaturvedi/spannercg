@@ -3790,7 +3790,7 @@ export class ToolHandler {
     // read entirely from the request memo. Their logic is untouched; only the
     // edges' arrival time changes. Skipped on local, where per-node reads are
     // prepared statements and the wide IN-lists would cost more than they save.
-    if (cg.getRemoteGraphOps?.()) {
+    if (cg.isRemoteServing?.()) {
       // Same shape for the per-file drift check: one query for every candidate
       // file record instead of one per rendered file.
       await cg.prefetchFiles(sortedFiles.map(([p]) => p));

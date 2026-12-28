@@ -1,6 +1,6 @@
 # Native PostgreSQL backend for SpannerCG
 
-Branch: `feat/postgres-backend`. Status: approved. P0 (spike) done, results in [postgres-backend/p0-results.md](postgres-backend/p0-results.md). P1 not started.
+Branch: `feat/postgres-backend`. Status: approved. P0 (spike) done, results in [postgres-backend/p0-results.md](postgres-backend/p0-results.md). P1 (seams) implemented, results in [postgres-backend/p1-results.md](postgres-backend/p1-results.md); P2 not started.
 
 Full detail (interfaces, DDL, per-phase steps, CI): [postgres-backend/detailed-plan.md](postgres-backend/detailed-plan.md).
 The challenger's critique: [postgres-backend/council-challenge.md](postgres-backend/council-challenge.md).

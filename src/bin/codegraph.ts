@@ -1384,8 +1384,8 @@ async function indexPreflight(
       // A missing registry database = fresh onboarding (it is created on
       // push). Anything else: warn and proceed — the push's own claim is
       // the enforcement layer; the gate is guidance, not the lock.
-      const code = (err as { grpcCode?: number; code?: number }).grpcCode ?? (err as { code?: number }).code;
-      if (code !== 5) {
+      const { isNotFound } = await import('../storage/errors');
+      if (!isNotFound(err)) {
         const { authErrorHint } = await import('../db/spanner-preflight');
         const hint = authErrorHint(err);
         warn(hint
@@ -1693,8 +1693,8 @@ program
           try {
             h = await hydrateScratchFromRemote({ queries, store, projectRoot: projectPath });
           } catch (err) {
-            const code = (err as { grpcCode?: number }).grpcCode ?? (err as { code?: number }).code;
-            if (code === 5) {
+            const { isNotFound } = await import('../storage/errors');
+            if (isNotFound(err)) {
               // Task #36 (1): a missing database must be a deliberate,
               // actionable refusal — sync never auto-creates.
               error(`Spanner database '${cfg.database}' does not exist — run "spannercg index" first (sync never creates the database).`);

@@ -52,6 +52,28 @@ describe('architecture guards (§5.2.4)', () => {
     expect(violations).toEqual([]);
   });
 
+  it('src/storage/ imports no database driver, and only factory.ts imports a concrete store at runtime', () => {
+    const storageFiles = srcFiles.filter((f) => rel(f).startsWith('src/storage/'));
+    expect(storageFiles.length).toBeGreaterThan(0);
+    const violations: string[] = [];
+    for (const file of storageFiles) {
+      const r = rel(file);
+      const content = fs.readFileSync(file, 'utf-8');
+      if (/from\s+['"](?:@google-cloud\/spanner|pg|pg-copy-streams|better-sqlite3)['"]/.test(content) ||
+          /require\s*\(\s*['"](?:@google-cloud\/spanner|pg|pg-copy-streams|better-sqlite3)['"]\s*\)/.test(content)) {
+        violations.push(`${r}: imports a database driver`);
+      }
+      if (r === 'src/storage/factory.ts') continue;
+      // Every import of a concrete store or registry class must be type-only.
+      for (const line of content.split('\n')) {
+        if (/^\s*import\s+(?!type\b)[^;]*from\s+['"]\.\.\/(?:db|registry)\//.test(line)) {
+          violations.push(`${r}: runtime import of a concrete store: ${line.trim()}`);
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
   it('no .endpoint property reads exist in src/ outside connection-profile, spanner-client, setup, and portal display layers', () => {
     const allowed = new Set([
       'src/db/connection-profile.ts',

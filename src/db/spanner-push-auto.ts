@@ -33,7 +33,8 @@ import * as os from 'os';
 import * as path from 'path';
 import { createDatabase } from './sqlite-adapter';
 import { QueryBuilder } from './queries';
-import { SpannerStore, SpannerStoreOptions } from './spanner-store';
+import type { SpannerStoreOptions } from './spanner-store';
+import { openGraphStore } from '../storage/factory';
 import { serializePushWorkerProfile, toConnectionProfile } from './connection-profile';
 import {
   computePushDiff,
@@ -147,7 +148,7 @@ export async function pushGraphToSpannerAuto(opts: {
   const { dbPath, projectRoot, spanner, storeSource } = opts;
   const { db: raw } = createDatabase(dbPath);
   const queries = new QueryBuilder(raw);
-  const store = SpannerStore.open(spanner);
+  const store = openGraphStore(spanner);
   try {
     const diff = await computePushDiff(
       raw as unknown as Parameters<typeof computePushDiff>[0],
@@ -195,7 +196,7 @@ export async function pushGraphToSpannerAuto(opts: {
             'SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn, COUNT(*) OVER () AS total FROM nodes) WHERE rn % ? = 0 AND rn < total'
           )
           .all(splitEvery) as Array<{ id: string }>;
-        splitPointsAdded = await store.addSplitPoints('nodes', sampled.map((r) => [r.id]));
+        splitPointsAdded = (await store.addSplitPoints?.('nodes', sampled.map((r) => [r.id]))) ?? 0;
       } catch { /* advisory: proceed unsplit */ }
     }
 

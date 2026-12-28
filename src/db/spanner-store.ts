@@ -462,6 +462,11 @@ export class SpannerStore implements GraphStore {
     }
   }
 
+  /** Engine-neutral name for {@link dropDatabase} (see src/storage/remote-graph.ts). */
+  async dropGraph(): Promise<void> {
+    await this.dropDatabase();
+  }
+
   /**
    * Pre-split a table so a bulk load parallelizes from the first write. A
    * freshly created table is a single split — every write lands on one

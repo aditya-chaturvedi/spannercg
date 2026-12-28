@@ -37,12 +37,13 @@ import { WalCheckpointValve, resolveWalValveMb } from './db/wal-valve';
 import { QueryBuilder } from './db/queries';
 import { GraphStore } from './db/driver';
 import { SqliteStore } from './db/sqlite-store';
-import { SpannerStore } from './db/spanner-store';
+import type { RemoteGraphStore } from './storage/remote-graph';
 import { type SpannerBackendConfig } from './db/spanner-config';
 import { formatSpannerBackendLabel } from './db/connection-profile';
 import { SpannerBackendError } from './errors';
 import { resolveAttachBackend, resolveWriterTarget, resolveWriterTargetSync, resolveRegistryTarget, AttachResolutionError } from './db/attach-resolver';
-import { pushGraphToSpanner, PushResult, openOrCreateSpannerStore } from './db/spanner-push';
+import { pushGraphToSpanner, PushResult } from './db/spanner-push';
+import { openGraphStore, openOrCreateGraphStore } from './storage/factory';
 import { assertScipRunPolicy, ScipGuardError, isScipGuardError } from './db/scip-guard';
 import { tlog } from './ui/timing-log';
 import { BatchingStore } from './db/batching-store';
@@ -194,7 +195,7 @@ export class CodeGraph {
    * attach mode must refuse, and the stub's error says so.
    */
   private readonly attachMode: boolean;
-  private spannerStore: SpannerStore | null = null;
+  private spannerStore: RemoteGraphStore | null = null;
   /** Attach mode only: whether the §7 memory mirror is serving reads. */
   private mirrorEngaged = false;
   /** Whether the most recent `indexAll()`/`sync()` on this instance supplied a `--scip` artifact. */
@@ -213,7 +214,7 @@ export class CodeGraph {
     db: DatabaseConnection,
     queries: QueryBuilder,
     projectRoot: string,
-    attach?: { store: SpannerStore }
+    attach?: { store: RemoteGraphStore }
   ) {
     this.attachMode = !!attach;
     this.db = db;
@@ -247,7 +248,7 @@ export class CodeGraph {
 
   /** Attach-mode wiring: reads flow through the SpannerStore; every
    *  local-index collaborator is a throwing stub. */
-  private wireAttachedLayers(store: SpannerStore): void {
+  private wireAttachedLayers(store: RemoteGraphStore): void {
     try {
       store.setProjectNameTokens(deriveProjectNameTokens(this.projectRoot));
     } catch {
@@ -542,7 +543,7 @@ export class CodeGraph {
    */
   static async openAttachedFromConfig(cfg: SpannerBackendConfig, displayRoot: string): Promise<CodeGraph> {
     const resolvedRoot = path.resolve(displayRoot);
-    const store = SpannerStore.open(cfg);
+    const store = openGraphStore(cfg);
     // Connectivity + provenance probe: one metadata read tells us the
     // database exists, we can auth, and which graph schema wrote it.
     const schemaVersion = await store.getMetadata('schema_version');
@@ -1988,7 +1989,7 @@ export class CodeGraph {
    * prepared-statement call and the extra breadth would be pure waste.
    */
   async warmCallNeighborhood(ids: readonly string[]): Promise<void> {
-    if (!this.attachMode || this.mirrorEngaged || ids.length === 0) return;
+    if (!this.isRemoteServing() || ids.length === 0) return;
     // SIZE GUARDS (measured on vscode, 353k nodes): warming a mega-hub —
     // an interface with tens of thousands of implementers — pulls its whole
     // neighborhood as node records, hundreds of MB client-side, and the GC
@@ -2338,7 +2339,7 @@ export class CodeGraph {
     const cfg = target.cfg;
     if (!this.spannerStore) {
       const tOpen = Date.now();
-      this.spannerStore = await openOrCreateSpannerStore(cfg);
+      this.spannerStore = await openOrCreateGraphStore(cfg);
       tlog(`[push-timing] graph store open: ${Date.now() - tOpen}ms`);
     }
     const raw = this.db.getDb() as unknown as { prepare(sql: string): { all(...a: unknown[]): unknown[] } };
@@ -2605,12 +2606,23 @@ export class CodeGraph {
    * Explore's hot blocks branch on this to replace their sequential
    * per-node loops with anchored server-side traversals.
    */
-  getRemoteGraphOps(): SpannerStore | null {
+  getRemoteGraphOps(): RemoteGraphStore | null {
     // True when serving remotely WITHOUT the mirror. Returns the BATCHING
     // wrapper (it delegates every GQL op) so node/edge reads made by
     // GQL-driven code paths still hit the request memo instead of the wire.
-    if (!this.attachMode || this.mirrorEngaged) return null;
-    return this.store as unknown as SpannerStore;
+    if (!this.isRemoteServing()) return null;
+    return this.store as unknown as RemoteGraphStore;
+  }
+
+  /**
+   * Whether this instance serves reads from a shared remote store (any engine)
+   * rather than a local index. This is a plain predicate: call sites that only
+   * need to know "are we remote?" use it instead of testing
+   * {@link getRemoteGraphOps} for null, so the answer never depends on which
+   * traversal operations a given engine implements.
+   */
+  isRemoteServing(): boolean {
+    return this.attachMode && !this.mirrorEngaged;
   }
 
   // ===========================================================================
