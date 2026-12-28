@@ -776,6 +776,56 @@ async function pushToSpannerIfConfigured(
 // Commands
 // =============================================================================
 
+/** Shared PostgreSQL flags for `setup` and `connect`. */
+interface PgCliOptions {
+  backend?: string; pgUrl?: string; pgHost?: string; pgPort?: string; pgDatabase?: string; pgUser?: string;
+  pgSslmode?: string; pgSslCa?: string; registrySchema?: string; createRoles?: boolean;
+  reconfigure?: boolean; endpoint?: string; project?: string; instance?: string; registryDb?: string; provision?: boolean;
+}
+
+function addPgOptions(cmd: Command): Command {
+  return cmd
+    .option('--pg-url <url>', 'PostgreSQL URL (postgres://user@host:5432/db?sslmode=require); a password in it is used once, never saved')
+    .option('--pg-host <host>', 'PostgreSQL host')
+    .option('--pg-port <port>', 'PostgreSQL port (default 5432)')
+    .option('--pg-database <name>', 'PostgreSQL database')
+    .option('--pg-user <name>', 'PostgreSQL user (default postgres)')
+    .option('--pg-sslmode <mode>', 'disable, require (default) or verify-full')
+    .option('--pg-ssl-ca <path>', 'CA bundle (PEM) for verify-full')
+    .option('--registry-schema <name>', 'Schema that holds the registry (default codegraph_registry)');
+}
+
+/** The PostgreSQL branch of `setup` / `connect`. Returns false when the flags are not about PostgreSQL. */
+async function runPgSetupFlow(mode: 'setup' | 'connect', opts: PgCliOptions, interactiveMode?: boolean): Promise<boolean> {
+  const { validatePgSetupFlags, runPostgresSetup, PG_SETUP_CANCEL } = await import('../setup/postgres');
+  const v = validatePgSetupFlags(opts);
+  if (!v.ok) { error(v.error); process.exitCode = 1; return true; }
+  if (!v.engaged && !interactiveMode) return false;
+  const clack = await importESM('@clack/prompts');
+  const { readGlobalConfig, writePostgresProfile } = await import('../setup/global-config');
+  const nonInteractive = Boolean(opts.pgUrl || opts.pgHost || !process.stdin.isTTY);
+  const result = await runPostgresSetup({
+    mode,
+    flags: opts,
+    prompt: {
+      intro: (m: string) => clack.intro(m),
+      outro: (m: string) => clack.outro(m),
+      info: (m: string) => clack.log.info(m),
+      error: (m: string) => clack.log.error(m),
+      text: async (o): Promise<string | symbol> => { const r = await clack.text(o); return clack.isCancel(r) ? PG_SETUP_CANCEL : (r as string); },
+      confirm: async (o): Promise<boolean | symbol> => { const r = await clack.confirm(o); return clack.isCancel(r) ? PG_SETUP_CANCEL : (r as boolean); },
+      task: async (start, work) => { const sp = clack.spinner(); sp.start(start); try { return await work(); } finally { sp.stop(); } },
+    },
+    readConfig: () => readGlobalConfig(),
+    writePostgres: (pg) => writePostgresProfile(pg),
+    installAgents: async () => { const { runInstaller } = await import('../installer'); await runInstaller(); },
+    reconfigure: opts.reconfigure,
+    nonInteractive,
+  });
+  if (result.status !== 'complete' && result.status !== 'cancelled') process.exitCode = 1;
+  return true;
+}
+
 /**
  * The engineer connect flow (CUJ J3): point THIS machine at an existing shared
  * instance, verify read access, and wire the agents. Provisions nothing.
@@ -837,14 +887,16 @@ async function runConnectFlow(opts: {
  * verify read access, and install into agents. The platform-side `setup`
  * wizard still offers the same flow behind its "Connect" mode.
  */
-program
+addPgOptions(program
   .command('connect')
-  .description('Connect this machine to your team’s shared instance (read-only) and wire up your agents')
+  .description('Connect this machine to your team’s shared instance (read-only) and wire up your agents'))
   .option('--reconfigure', 'Re-ask for the connection settings even when this machine is already configured')
   .option('--project <id>', 'Google Cloud project id')
   .option('--instance <id>', 'Google Cloud Spanner instance id')
   .option('--registry-db <name>', 'Catalog database name (default: codegraph-registry)')
-  .action(async (opts: { reconfigure?: boolean; project?: string; instance?: string; registryDb?: string }) => {
+  .option('--backend <backend>', 'Use "postgres" to connect to a PostgreSQL-hosted instance (see the --pg-* options)')
+  .action(async (opts: { reconfigure?: boolean; project?: string; instance?: string; registryDb?: string } & PgCliOptions) => {
+    if (await runPgSetupFlow('connect', opts)) return;
     await runConnectFlow({
       reconfigure: opts.reconfigure,
       project: opts.project,
@@ -859,11 +911,12 @@ program
  * Spanner instance → cached coordinates) or local Spanner Omni setup.
  * Creates no repo and indexes nothing.
  */
-program
+addPgOptions(program
   .command('setup')
-  .description('Guided setup of the codebase-knowledge backend (Google Cloud Spanner or local Spanner Omni)')
+  .description('Guided setup of the codebase-knowledge backend (Google Cloud Spanner, local Spanner Omni, or PostgreSQL)'))
+  .option('--create-roles', 'PostgreSQL: create the cg_reader / cg_writer roles and grant them on the registry and graphs')
   .option('--reconfigure', 'Re-ask for the connection settings even when this machine is already configured')
-  .option('--backend <backend>', 'Backend kind: "cloud" or "omni"')
+  .option('--backend <backend>', 'Backend kind: "cloud", "omni" or "postgres"')
   .option('--endpoint <host:port>', 'Local Spanner Omni loopback endpoint (e.g. localhost:15000)')
   .option('--project <id>', 'Google Cloud project id (for --backend cloud)')
   .option('--instance <id>', 'Google Cloud Spanner instance id (for --backend cloud)')
@@ -877,7 +930,8 @@ program
     instance?: string;
     registryDb?: string;
     provision?: boolean;
-  }) => {
+  } & PgCliOptions) => {
+    if (await runPgSetupFlow('setup', opts)) return;
     const { validateSetupFlags, runOmniSetup } = await import('../setup/omni');
     const validated = validateSetupFlags(opts);
     if (!validated.ok) {
@@ -930,9 +984,22 @@ program
           { value: 'connect', label: 'Connect this machine to my team’s shared instance', hint: 'engineer — read the shared graphs, no provisioning' },
           { value: 'provision', label: 'Provision or manage the shared instance', hint: 'platform team — create/verify the Spanner instance' },
           { value: 'omni', label: 'Use local Spanner Omni (Docker on this machine)', hint: 'single-machine local Spanner — no GCP project or ADC needed' },
+          { value: 'postgres', label: 'Use PostgreSQL (self-hosted, RDS, Aurora, Cloud SQL)', hint: 'host outside GCP — native PostgreSQL 15+' },
         ],
       });
       if (clack.isCancel(picked)) return;
+      if (picked === 'postgres') {
+        const role = await clack.select({
+          message: 'PostgreSQL: what do you want to do?',
+          options: [
+            { value: 'setup', label: 'Set up the shared registry (platform team)', hint: 'creates the registry; optionally the reader/writer roles' },
+            { value: 'connect', label: 'Connect to my team’s PostgreSQL (engineer)', hint: 'read the shared graphs, nothing is created' },
+          ],
+        });
+        if (clack.isCancel(role)) return;
+        await runPgSetupFlow(role as 'setup' | 'connect', { ...opts, backend: 'postgres' }, true);
+        return;
+      }
       mode = picked as 'connect' | 'provision' | 'omni';
     }
 
@@ -1206,6 +1273,12 @@ program
       // Backend resolution: env, else the machine config from `setup` /
       // `connect`. Without either there is nothing to drop from.
       const { fromConnectionProfile, formatSpannerBackendLabel, toConnectionProfile } = await import('../db/connection-profile');
+      if ((await import('../db/pg-config')).isPgSelected()) {
+        clack.log.error('`drop-repo` is not available on PostgreSQL yet. Drop the repo\'s schema with SQL instead: DROP SCHEMA <graph schema> CASCADE, then delete its row from the registry.');
+        process.exitCode = 1;
+        clack.outro('');
+        return;
+      }
       const coords = resolveRegistryCoords();
       if (!coords) {
         clack.log.error('No shared instance is configured on this machine — nothing to drop from. Run `spannercg setup` (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
@@ -1826,6 +1899,11 @@ async function runStatusPortal(
 ): Promise<void> {
   const { resolveRegistryCoords } = await import('../db/attach-resolver');
   const { fromConnectionProfile, toConnectionProfile } = await import('../db/connection-profile');
+  if ((await import('../db/pg-config')).isPgSelected()) {
+    error('The status portal is not available on PostgreSQL yet. Use `spannercg status` inside a repo, or query the registry schema directly.');
+    process.exitCode = 1;
+    return;
+  }
   const registryConfig = resolveRegistryCoords();
   if (!registryConfig) {
     error(
@@ -1952,7 +2030,12 @@ program
     {
       const { resolveRegistryCoords } = await import('../db/attach-resolver');
       const { formatSpannerBackendLabel } = await import('../db/connection-profile');
-      const coords = resolveRegistryCoords();
+      const pgSel = (await import('../db/pg-config')).isPgSelected();
+      const coords = pgSel ? null : resolveRegistryCoords();
+      if (pgSel && options.repo) {
+        error('`status --repo` is not available on PostgreSQL yet.');
+        process.exit(1);
+      }
       if (!coords && options.repo) {
         error('No shared instance is configured — `--repo` reads from the shared instance. Run `spannercg setup` once (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
         process.exit(1);

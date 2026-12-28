@@ -131,13 +131,18 @@ jobs:
       - name: Start PostgreSQL ${{ matrix.pg }} (${{ matrix.pooler }})
         id: pg
         run: |
-          url="$(bash scripts/ci/pg-start.sh "${{ matrix.pg }}" "${{ matrix.pooler }}" | tail -1)"
+          out="$(bash scripts/ci/pg-start.sh "${{ matrix.pg }}" "${{ matrix.pooler }}")"
+          url="$(printf '%s\n' "$out" | tail -1)"
+          direct="$(printf '%s\n' "$out" | tail -2 | head -1)"
           echo "::add-mask::${url}"
+          echo "::add-mask::${direct}"
           echo "url=${url}" >> "$GITHUB_OUTPUT"
+          echo "direct=${direct}" >> "$GITHUB_OUTPUT"
 
       - name: Run PostgreSQL integration suites sequentially
         env:
           SPANNERCG_PG_TEST_URL: ${{ steps.pg.outputs.url }}
+          SPANNERCG_PG_TEST_DIRECT_URL: ${{ steps.pg.outputs.direct }}
           SPANNERCG_PG_REQUIRED: '1'
         run: |
           npx vitest run __tests__/*-pg.test.ts \
@@ -157,6 +162,7 @@ jobs:
       - name: Parity suite again with the search shim off (native full-text path)
         env:
           SPANNERCG_PG_TEST_URL: ${{ steps.pg.outputs.url }}
+          SPANNERCG_PG_TEST_DIRECT_URL: ${{ steps.pg.outputs.direct }}
           SPANNERCG_PG_REQUIRED: '1'
           SPANNERCG_NO_SEARCH_SHIM: '1'
         run: npx vitest run __tests__/postgres-store-parity-pg.test.ts --fileParallelism=false --testTimeout=120000
@@ -164,6 +170,7 @@ jobs:
       - name: Seeded ledger chaos soak (25 seeds)
         env:
           SPANNERCG_PG_TEST_URL: ${{ steps.pg.outputs.url }}
+          SPANNERCG_PG_TEST_DIRECT_URL: ${{ steps.pg.outputs.direct }}
           SPANNERCG_PG_REQUIRED: '1'
           SPANNERCG_PG_CHAOS_SEEDS: '25'
         run: |

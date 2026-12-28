@@ -20,6 +20,7 @@
  */
 
 import { createHash } from 'crypto';
+import { readGlobalConfig } from '../setup/global-config';
 
 export type PgSslMode = 'disable' | 'require' | 'verify-full';
 
@@ -103,12 +104,38 @@ export function pgPasswordFromEnv(env: NodeJS.ProcessEnv = process.env): string 
   try { return parsePgUrl(url).password; } catch { return undefined; }
 }
 
-/** Is the process environment asking for the PostgreSQL engine? */
+/**
+ * The PostgreSQL block of this machine's config (`spannercg setup --backend postgres`), or
+ * nothing. Read only for the real process environment or an environment that names a config
+ * home (`XDG_CONFIG_HOME` / `APPDATA`), so a synthetic `{}` environment (a unit test) never
+ * picks up whatever the developer's own machine is configured for.
+ */
+function machinePg(env: NodeJS.ProcessEnv): { engine?: string; profile?: Partial<PgConnectionProfile> } {
+  if (env !== process.env && !env.XDG_CONFIG_HOME && !env.APPDATA) return {};
+  const c = readGlobalConfig(env);
+  if (c.engine !== 'postgres') return {};
+  const p = c.postgres;
+  return {
+    engine: 'postgres',
+    ...(p ? { profile: { host: p.host, database: p.database, port: p.port, user: p.user, sslmode: p.sslmode, sslRootCert: p.sslRootCert, registrySchema: p.registrySchema } } : {}),
+  };
+}
+
+/**
+ * Is PostgreSQL the engine? Environment first, then this machine's config.
+ *  1. `SPANNERCG_BACKEND` says so explicitly (postgres/postgresql/pg, anything else means no).
+ *  2. `SPANNERCG_PG_URL` / `SPANNERCG_PG_HOST` are set.
+ *  3. Spanner variables are set (an explicit Spanner choice in the environment beats the file).
+ *  4. The machine config says `engine: "postgres"`.
+ */
 export function isPgSelected(env: NodeJS.ProcessEnv = process.env, configEngine?: string): boolean {
   const b = env.SPANNERCG_BACKEND?.trim().toLowerCase();
   if (b) return b === 'postgres' || b === 'postgresql' || b === 'pg';
   if (env.SPANNERCG_PG_URL?.trim() || env.SPANNERCG_PG_HOST?.trim()) return true;
-  return configEngine === 'postgres';
+  if (configEngine !== undefined) return configEngine === 'postgres';
+  if (env.SPANNERCG_SPANNER_BACKEND?.trim() || env.SPANNERCG_SPANNER_INSTANCE?.trim()
+    || env.SPANNERCG_SPANNER_PROJECT?.trim() || env.SPANNERCG_SPANNER_ENDPOINT?.trim()) return false;
+  return machinePg(env).engine === 'postgres';
 }
 
 function parseSslMode(raw: string | undefined): PgSslMode {
@@ -172,6 +199,7 @@ export function resolvePgProfile(
   env: NodeJS.ProcessEnv = process.env,
   fromConfig?: Partial<PgConnectionProfile>
 ): { profile: PgConnectionProfile; password?: string } | null {
+  fromConfig = fromConfig ?? machinePg(env).profile;
   const registrySchema = env.SPANNERCG_PG_REGISTRY_SCHEMA?.trim()
     || fromConfig?.registrySchema || PG_DEFAULT_REGISTRY_SCHEMA;
   const envPassword = env.SPANNERCG_PG_PASSWORD ?? env.PGPASSWORD;

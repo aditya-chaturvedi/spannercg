@@ -10,7 +10,9 @@
 #
 #   scripts/ci/pg-start.sh <pg-major> <direct|pgbouncer>
 #
-# Prints the URL to export as SPANNERCG_PG_TEST_URL on the last line.
+# Prints two lines: the direct-to-PostgreSQL URL (export as SPANNERCG_PG_TEST_DIRECT_URL, for suites that
+# log in as other roles, which PgBouncer here cannot authenticate) and, last, the URL to export as
+# SPANNERCG_PG_TEST_URL (the PgBouncer one in pgbouncer mode).
 # Containers bind to 127.0.0.1 only. Stop with: docker rm -f cgci-pg cgci-bouncer
 
 set -euo pipefail
@@ -48,4 +50,5 @@ if [ "${MODE}" = "pgbouncer" ]; then
   done
 fi
 
+echo "postgres://postgres:${PASS}@127.0.0.1:${PG_PORT}/postgres?sslmode=disable"
 echo "postgres://postgres:${PASS}@127.0.0.1:${PORT}/postgres?sslmode=disable"

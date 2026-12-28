@@ -35,6 +35,7 @@ import {
 import {
   assertPgIdentifier, pgPasswordFromEnv, quotePgIdent, type PostgresBackendConfig,
 } from './pg-config';
+import { grantPgSchemaToRoles } from './pg-roles';
 import {
   bootstrapPgSchema, ensurePgSearchIndexes, getGraphPgDDL, GRAPH_SCHEMA_VERSION, PG_FTS_RANK_WEIGHTS, PG_FTS_SCORE_SCALE, PG_FTS_VECTOR_SQL,
 } from './pg-schema';
@@ -126,7 +127,9 @@ export class PostgresStore implements GraphStore {
   static async create(cfg: PostgresBackendConfig, opts: PostgresStoreOptions = {}): Promise<PostgresStore> {
     const store = PostgresStore.open(cfg, opts);
     try {
-      await withPgRetry(() => bootstrapPgSchema(store.pool, store.schema, COMPONENT, GRAPH_SCHEMA_VERSION, getGraphPgDDL()));
+      const created = await withPgRetry(() => bootstrapPgSchema(store.pool, store.schema, COMPONENT, GRAPH_SCHEMA_VERSION, getGraphPgDDL()));
+      // A brand-new graph is visible to readers (and owned by the writer group) without a DBA, when the roles exist.
+      if (created) await grantPgSchemaToRoles(store.pool, store.schema, 'graph');
       await ensurePgSearchIndexes(store.pool, store.schema);
     } catch (err) {
       await store.close().catch(() => undefined);

@@ -69,7 +69,7 @@ Architecture guards (`__tests__/architecture-guards.test.ts`, each shown to fail
 
 ## 4. Engine selection and configuration
 
-Engine selection is **environment-only** (a `config.json` engine field is not built).
+Engine selection is environment first, then the machine config (`config.json`, written by `setup`/`connect`). Precedence in `isPgSelected`: `SPANNERCG_BACKEND`, then `SPANNERCG_PG_URL`/`_HOST`, then Spanner variables (mean "not PostgreSQL"), then `engine: "postgres"` in the machine config. `machinePg(env)` reads the config only for `process.env` or an env that carries `XDG_CONFIG_HOME`/`APPDATA`, so unit tests with synthetic `{}` environments stay hermetic. See section 4.1 for the config shape.
 
 | Variable | Meaning |
 |---|---|
@@ -89,6 +89,20 @@ Engine selection is **environment-only** (a `config.json` engine field is not bu
 - `PostgresBackendConfig = { engine: 'postgres', profile, schema }` addresses one graph. `PgRegistryBackendConfig = { engine: 'postgres', profile, repoId }` addresses the registry. The two guards `isPostgresBackendConfig` (requires a string `schema`) and `isPgRegistryTarget` (requires a string `repoId`) each require their own discriminating field. Before this was fixed, a registry target matched the graph guard and the registry opened as Spanner.
 - Identifiers are validated (`assertPgIdentifier`) and quoted (`quotePgIdent`) before reaching SQL.
 - **Graph schema per repo**: the pin `SPANNERCG_PG_SCHEMA`, else `defaultPgSchemaId(repoId)`, else the registry's recorded `graph_database`. `defaultPgSchemaId` gives `cg_<id>` when the repo id is already a plain `[a-z0-9_]` name that fits; anything lossy (slashes, upper case) or over 63 bytes is slugged and gets `_` + 8 hex of sha256, so `a/b` and `a-b` cannot collide.
+
+### 4.1 Machine config, roles, and `setup`/`connect`
+
+**Config.** `engine: "postgres"` plus `postgres: {host, port, database, user, sslmode, sslRootCert, registrySchema}` in the machine config. There is deliberately no password field: `parsePostgresFields` ignores a hand-edited `password` key and the writer never emits one (file mode 0600). Writing the PostgreSQL profile (`writePostgresProfile`) deletes `backend/project/instance/endpoint/registryDatabase`; writing Spanner coordinates deletes `engine/postgres`, so the two can never both be live.
+
+**Roles (`src/db/pg-roles.ts`).** NOLOGIN group roles `cg_reader` (CONNECT; USAGE and SELECT on the registry and every graph schema) and `cg_writer` (member of `cg_reader`; CREATE on the database; INSERT/UPDATE/DELETE; owner of schemas and tables). People and services are LOGIN roles that are members. `ensurePgRoles` is idempotent (a 42710 race guard on creation), grants the registry and every discovered graph schema (`listPgGraphSchemas`: schemas holding `nodes`, `edges` and `project_metadata`), and tries an ownership transfer. `grantPgSchemaToRoles` runs when `PostgresStore.create` or `PostgresRegistryStore.openOrCreate` created a schema, only if both roles exist, best effort and silent, so a new repo is readable immediately. Not a security boundary beyond ordinary PostgreSQL privileges: a login with `cg_writer` can write every graph.
+
+**`setup` and `connect` (`src/setup/postgres.ts`).** One engine, injected effects (prompter, preflight, bootstrap, roles, probe, writer), so tests drive it with fakes. The CLI intercepts `setup` and `connect` when `validatePgSetupFlags` says the request is about PostgreSQL (`--backend postgres|postgresql|pg` or any `--pg-*`, `--registry-schema`, `--create-roles` flag); otherwise the Spanner flow runs unchanged and its messages are byte-identical. Mixing with Spanner flags, or `--pg-url` with the individual flags, is rejected.
+- Coordinates come from flags, else the saved config, else prompts (non-interactive when `--pg-url`/`--pg-host` is given or stdin is not a TTY).
+- The password comes from the environment only. One in the URL is used for the run, announced as not saved, and never echoed or persisted.
+- Preflight runs before any write; an unreachable server writes nothing.
+- `setup`: needs CREATE on the database, bootstraps the registry, with `--create-roles` creates roles and prints the `GRANT` lines; a login without CREATEROLE gets a typed message and nothing is saved.
+- `connect`: runs the real read path (`probePgRegistry` lists the registry) and maps 28P01 to the password remedy, 42501 to the exact `GRANT cg_reader TO "<user>"`, 3F000/42P01 to "no registry", connection errors to the network/SSL hint. Nothing is saved on failure. Provisions nothing.
+- `drop-repo` and the instance `status` portal print a clear "not available on PostgreSQL yet" instead of the Spanner "no instance configured" error.
 
 ## 5. Connection layer (`src/db/postgres-client.ts`)
 
@@ -246,7 +260,10 @@ New files
 | `src/db/remote-rows.ts` | Engine-neutral row types and mappers (moved from `spanner-store.ts`) |
 | `src/db/schema.postgres.sql`, `src/registry/schema.registry.postgres.sql` | DDL |
 | `src/registry/postgres-registry-store.ts`, `postgres-job-ledger.ts` | Registry and ledger |
-| `scripts/ci/pg-start.sh`, `scripts/ci/pg-gate.cjs` | CI database start (PG 15/17, direct or PgBouncer) and the anti-false-green gate |
+| `scripts/ci/pg-start.sh`, `scripts/ci/pg-gate.cjs` | CI database start (PG 15/17, direct or PgBouncer; prints the direct URL, then the test URL) and the anti-false-green gate |
+| `src/db/pg-roles.ts` | `cg_reader`/`cg_writer` creation, grants, auto-grant for new schemas, membership SQL |
+| `src/setup/postgres.ts` | `setup`/`connect --backend postgres`: flag validation, flow, probe, remedies |
+| `postgres.md` | User guide |
 
 Modified files that touch Spanner-family code (type or branch additions; behavior unchanged)
 
@@ -260,7 +277,11 @@ Modified files that touch Spanner-family code (type or branch additions; behavio
 | `src/db/attach-resolver.ts` | PostgreSQL branch for writer and registry targets |
 | `src/index.ts`, `src/bin/codegraph.ts`, `src/context/index.ts`, `src/mcp/{engine,repo-router,tools}.ts` | Factory use, `RemoteGraphStore` typing, PostgreSQL hints and wiring |
 | `package.json` | `pg` and `pg-copy-streams` dependencies (+ `@types`); `copy-assets` copies both PostgreSQL DDL files |
-| `.github/workflows/ci.yml` | `pg-integration` job (section 12.3) |
+| `.github/workflows/ci.yml` | `pg-integration` job (section 12.3); exports `SPANNERCG_PG_TEST_DIRECT_URL` |
+| `src/setup/global-config.ts` | `engine`/`postgres` fields, `writePostgresProfile`, engine-switch clearing |
+| `src/db/pg-config.ts` | `machinePg`, config fallback in `isPgSelected`/`resolvePgProfile` |
+| `src/bin/codegraph.ts` | `--pg-*` options, `runPgSetupFlow`, `setup`/`connect` interception, interactive PostgreSQL choice, PostgreSQL guards in `drop-repo`/`status` |
+| `src/db/postgres-store.ts`, `src/registry/postgres-registry-store.ts` | Auto-grant hooks for new schemas |
 
 `pg-copy-streams` is installed but unused (reserved for a COPY fast path, section 14). `pg` is a regular dependency, loaded lazily; the bundle build uses `npm ci --omit=dev`.
 
@@ -280,6 +301,7 @@ No database needed
 |---|---|
 | `ledger-rules.test.ts` (15) | Pure ledger rules, including equivalence to a literal copy of the original inline Spanner logic over a grid of inputs |
 | `storage-errors.test.ts` (3) | Error helpers keep the old Spanner semantics |
+| `postgres-setup.test.ts` (24) | `validatePgSetupFlags` matrix; `runPostgresSetup` with fakes (connect, unreachable writes nothing, every probe-failure remedy, URL password used once and never saved or echoed, env password wins, setup blocked without CREATE, roles output, CREATEROLE failure, interactive prompts and cancel); machine-config engine switch and clearing, no password persisted, mode 0600, hand-edited password ignored, selection precedence |
 | `pg-config.test.ts` (8) | URL parsing, selection, redaction, identifier rules, schema id hashing |
 | `postgres-client.test.ts` (6) | Type parsing, retry classes, error mapping, using a fake `pg` module |
 | `architecture-guards.test.ts` (3 added) | Storage/driver import rules; PgBouncer-safety lint |
@@ -301,6 +323,8 @@ Graph store
 | `postgres-store-parity-pg` (17) | `GraphTraverser` and SEARCH/SCORE port equal SQLite; all nine `gql*` operations equal a JS oracle on seeded random graphs with cycles, parallel and dangling edges. Runs twice in CI, with the shim and with `SPANNERCG_NO_SEARCH_SHIM=1` (the native full-text stage), both 17 of 17 |
 | `postgres-search-pg` (9) | Native search with the shim off, on a 2,500-node seeded synthetic graph: the full-text and trigram indexes exist and ensuring them again is a no-op; tie-aware top-10 value at least 0.9 against the shim over 35 golden queries (measured 0.993); the exact name ranks first; `kind`/`language`/`path:` filters hold; paging; hostile query text (`'`, `\\`, `foo:*`, `<->`, `& | !`, an unterminated quote, 5,000 characters, emoji, SQL text) never throws and never damages data; the planner can use `idx_nodes_fts` and `idx_nodes_name_trgm`; substring lookups equal the shim; a graph created before the indexes gains them on the next writer open while six openers race |
 | `postgres-traversal-pg` (5) | Directed closure on a seeded 1,500-node graph with cycles, dangling targets and a hub: the recursive CTE equals a JS oracle in both directions, with kind filters and depth bounds; the BFS fallback equals the same oracle; a 1 ms statement timeout on the hub degrades to BFS and still answers; the visited cap yields a subset without error; a non-timeout error is not swallowed |
+| `postgres-roles-pg` (5) | Roles are created idempotently; a reader reads the registry and graphs and gets 42501 on every write; a login without a role gets 42501 on read; a graph created by one writer is at once readable by the reader and writable by a second writer, owned by `cg_writer`; a login without CREATEROLE gets a typed error and nothing is created. Uses the direct URL |
+| `postgres-setup-pg` (5) | The real built CLI: admin `setup --create-roles` (config has coordinates, mode 0600, no password, password not in output); `connect` as a role-less login is refused with the `GRANT` remedy and saves nothing; after the grant `connect` succeeds; a wrong password is reported without leaking it; a writer indexes using only the machine config and `SPANNERCG_PG_PASSWORD` and a reader then sees the repo. Needs `dist/` and the direct URL |
 | `postgres-attach-pg` (9) | Attach by schema pin and by registry identity, preflight hints, router, per-request memo reset |
 
 Push pipeline and CLI
@@ -331,6 +355,8 @@ Matrix: PG 15 and 17 by direct and PgBouncer. Steps: `npm ci`, `npm run build` (
 | All PostgreSQL suites | Pass on PG 15, PG 17, and behind PgBouncer |
 | Deterministic CI gate run locally as CI runs it | 13 suite files, 100 tests, passes on PG 15 direct (earlier 11 files, 86 tests, also behind PgBouncer). The search, traversal, store and parity suites (54 tests) also pass on PG 17 and behind PgBouncer, and the parity suite with the shim off passes 17 of 17 on PG 15 and PgBouncer |
 | Chaos gate | 26 tests pass (ledger chaos 25 seeds + graph chaos 8 rounds); graph chaos also 12 rounds on PG 15 direct and behind PgBouncer |
+| P6 full run (PG 15 env) | Deterministic gate 15 files, 110 tests; full suite 3089 passed, 1 failed (`daemon-socket-fallback`, also fails on clean `main`), 300 skipped; `tsc` clean; architecture guards pass |
+| P6 setup/connect and roles | `postgres-setup.test.ts` 24, `postgres-roles-pg` 5 and `postgres-setup-pg` 5 pass on PG 15; roles also on PG 17 and with the PgBouncer test URL plus the direct URL |
 | Full suite (PG 15 env), after the native search work | 3054 passed, 2 failed, 300 skipped. The failures are `daemon-socket-fallback`, which also fails on clean `main`, and one `watcher.test.ts` file-watch timing test that fails under whole-suite load and passes alone (3 of 3). `mcp-initialize` failed once in an earlier run for the same reason |
 | Deadlocks | 0 server-detected with six concurrent writers (so the retry path itself was not exercised on the graph write path) |
 | Push throughput (opt-in perf smoke, `SPANNERCG_PG_PERF=1`) | 100k nodes + 100k edges: first push 3.3 s (about 60k rows/s), unchanged re-push 2.1 s. Local container on loopback, not a network or Aurora number; no Spanner Omni baseline measured |
@@ -346,8 +372,8 @@ Not verified
 |---|---|
 | Native `tsvector`/`pg_trgm` search, fallback only, never auto-selected over the shim | Built (section 7.3). Open: `pg_trgm` on RDS/Aurora/Cloud SQL, ranking on a real repository (the golden set is synthetic), `portal/collect.ts` code search |
 | Recursive-CTE flow witnesses | Evaluated and rejected on measurement (section 7.4); BFS ships. Closure gained a BFS timeout fallback |
-| `setup`/`connect --backend postgres`, `cg_reader`/`cg_writer` roles and grants documentation, config redaction, a `config.json` engine field, user docs | Not built (the reader grant helper exists) |
-| `portal/collect.ts` and the search-store openers still call the Spanner store directly; `memory-mirror.ts` is dead code | Open |
+| `setup`/`connect --backend postgres`, roles and grants, `config.json` engine field, redaction, user guide (`postgres.md`) | Built (section 4.1). Open: IAM authentication |
+| `portal/collect.ts`, the instance `status` portal, `drop-repo` and the search-store openers still call the Spanner store directly (they print a clear PostgreSQL message); `memory-mirror.ts` is dead code | Open |
 | COPY fast path and an optional transaction-granular fence | Deferred; unnest meets the measured baseline |
 | Wire multi-process workers into the production `pushToSpanner` path | Not done (changes Spanner behavior) |
 | Shim memory/startup measurements, cross-repo test ports, real lock-holding test for the stamp guard | Open |
@@ -363,7 +389,7 @@ Not verified
 6. **All nine `gql*` operations built.** Owner decision; about 600 lines; nothing can reject at request time.
 7. **`FOR UPDATE`/`FOR SHARE` fences, not `SERIALIZABLE`**; ledger retry only on proven rollback; outcome probe after a lost ack.
 8. **PgBouncer safety by construction**: schema-qualified names, `SET LOCAL` only, transaction-scoped advisory locks, enforced by a lint and a CI leg through a real PgBouncer.
-9. **Engine selection through the environment only**, so no Spanner config can accidentally select PostgreSQL.
+9. **Engine selection: environment first, then an explicit `engine: "postgres"` in the machine config.** Spanner variables always win over the config, and writing one engine's coordinates clears the other's, so no Spanner setup can accidentally select PostgreSQL. (Originally environment-only; the config field was added with `setup`/`connect`.)
 10. **`edges.source` cascades, `edges.target` does not**, mirroring Spanner's interleave.
 11. **Passwords never serialize** (profiles, worker env, logs).
 12. **Spanner-visible text stays byte-identical**; PostgreSQL gets engine-conditional strings.
@@ -371,6 +397,9 @@ Not verified
 14. **Native search normalises text before `to_tsvector`**, splitting on non-alphanumerics like FTS5 does, because the default parser's file-path and URL lexemes broke prefix matching on qualified names. Evidence: golden-set agreement with the shim went from 0.6 to 0.99 on multi-word queries.
 15. **Search indexes are created by writers only, as separate versioned components** (`search`, `search-trgm`), not folded into the graph DDL, so graphs created earlier upgrade in place without a table rebuild and a missing `pg_trgm` never blocks a push.
 16. **Flow witnesses stay a client-side BFS; closure falls back to BFS on a statement timeout.** A recursive CTE cannot hold a global visited set and was measured 40 times slower on a fan-out-8 graph.
+17. **Roles are NOLOGIN groups; the tool never creates logins or passwords.** Credentials stay with the customer's identity system; `setup` prints the `GRANT` lines. Auto-grant on schema creation is best effort and silent so it can never fail a push.
+18. **The machine config never holds a password.** A password in a URL is used once and not kept.
+19. **`connect` verifies with the real read path**, not a connection test, so the message names the step that fixes it.
 
 ## Appendix A: how the design was reviewed
 A proposer agent wrote the plan; a challenger agent attacked it against the code (19 findings: two blockers, nine major), all accepted and re-checked. Facts that changed the plan: `memory-mirror.ts` is dead code (attach mode is `SpannerStore` + `SearchShim` + `BatchingStore`); the seam is wider than `GraphStore`; `BatchingStore` rejects `gql*` when the inner store lacks them. No separate outside-model read was run. A council that accepts every finding produces less adversarial tension than ideal; the three points where the sides did not converge (shim size, edge foreign key, scope of the traversal operations) were settled by the owner and by the spike.

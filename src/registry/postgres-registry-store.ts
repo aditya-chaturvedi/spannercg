@@ -20,6 +20,7 @@
  */
 
 import { assertPgIdentifier, quotePgIdent, type PgConnectionProfile } from '../db/pg-config';
+import { grantPgSchemaToRoles } from '../db/pg-roles';
 import { bootstrapPgSchema, getRegistryPgDDL, REGISTRY_SCHEMA_VERSION } from '../db/pg-schema';
 import { PgPool, withPgRetry, type PgPoolOptions } from '../db/postgres-client';
 import type { IRegistryStore } from '../storage/registry';
@@ -60,9 +61,10 @@ export class PostgresRegistryStore implements IRegistryStore {
   static async openOrCreate(profile: PgConnectionProfile, opts: PgPoolOptions = {}): Promise<PostgresRegistryStore> {
     const store = PostgresRegistryStore.open(profile, opts);
     try {
-      await withPgRetry(() =>
+      const created = await withPgRetry(() =>
         bootstrapPgSchema(store.pool, store.schema, COMPONENT, REGISTRY_SCHEMA_VERSION, getRegistryPgDDL())
       );
+      if (created) await grantPgSchemaToRoles(store.pool, store.schema, 'registry');
     } catch (err) {
       await store.close().catch(() => undefined);
       throw err;
