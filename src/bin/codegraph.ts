@@ -779,7 +779,7 @@ async function pushToSpannerIfConfigured(
 /** Shared PostgreSQL flags for `setup` and `connect`. */
 interface PgCliOptions {
   backend?: string; pgUrl?: string; pgHost?: string; pgPort?: string; pgDatabase?: string; pgUser?: string;
-  pgSslmode?: string; pgSslCa?: string; registrySchema?: string; createRoles?: boolean;
+  pgSslmode?: string; pgSslCa?: string; pgAuth?: string; pgAwsRegion?: string; registrySchema?: string; createRoles?: boolean;
   reconfigure?: boolean; endpoint?: string; project?: string; instance?: string; registryDb?: string; provision?: boolean;
 }
 
@@ -792,6 +792,8 @@ function addPgOptions(cmd: Command): Command {
     .option('--pg-user <name>', 'PostgreSQL user (default postgres)')
     .option('--pg-sslmode <mode>', 'disable, require (default) or verify-full')
     .option('--pg-ssl-ca <path>', 'CA bundle (PEM) for verify-full')
+    .option('--pg-auth <mode>', 'password (default) or iam (RDS/Aurora IAM database authentication; needs @aws-sdk/rds-signer)')
+    .option('--pg-aws-region <region>', 'AWS region for IAM tokens (default: AWS_REGION, or parsed from an RDS host name)')
     .option('--registry-schema <name>', 'Schema that holds the registry (default codegraph_registry)');
 }
 
@@ -1265,6 +1267,7 @@ program
     const { defaultSpannerDatabaseId } = await import('../db/spanner-config');
     const { resolveRegistryCoords } = await import('../db/attach-resolver');
     const { RegistryStore } = await import('../registry/registry-store');
+    const { PostgresRegistryStore } = await import('../registry/postgres-registry-store');
     const { planDropRepo, executeDropRepo, graphOpener, graphCreator } = await import('../registry/drop-repo');
     const { loadExcludePatterns } = await import('../project-config');
 
@@ -1273,30 +1276,29 @@ program
       // Backend resolution: env, else the machine config from `setup` /
       // `connect`. Without either there is nothing to drop from.
       const { fromConnectionProfile, formatSpannerBackendLabel, toConnectionProfile } = await import('../db/connection-profile');
-      if ((await import('../db/pg-config')).isPgSelected()) {
-        clack.log.error('`drop-repo` is not available on PostgreSQL yet. Drop the repo\'s schema with SQL instead: DROP SCHEMA <graph schema> CASCADE, then delete its row from the registry.');
-        process.exitCode = 1;
-        clack.outro('');
-        return;
-      }
-      const coords = resolveRegistryCoords();
-      if (!coords) {
+      const pgCfg = await import('../db/pg-config');
+      const pgTarget = pgCfg.isPgSelected() ? pgCfg.resolvePgProfile() : null;
+      const coords = pgTarget ? null : resolveRegistryCoords();
+      if (!coords && !pgTarget) {
         clack.log.error('No shared instance is configured on this machine — nothing to drop from. Run `spannercg setup` (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
         process.exitCode = 1;
         clack.outro('');
         return;
       }
-      const profile = toConnectionProfile(coords);
-      clack.log.info(`Backend: ${formatSpannerBackendLabel(profile)}`);
+      // On PostgreSQL there is no Spanner profile; a placeholder (never 'omni') keeps the Omni-only branches off.
+      const profile = coords ? toConnectionProfile(coords) : ({ backend: 'cloud' } as ReturnType<typeof toConnectionProfile>);
+      clack.log.info(`Backend: ${pgTarget ? `postgres @ ${pgCfg.formatPgLabel(pgTarget.profile)}` : formatSpannerBackendLabel(profile)}`);
 
-      const reg = await RegistryStore.openOrCreate({ ...fromConnectionProfile(profile), database: coords.database });
+      const reg: import('../storage/registry').IRegistryStore = pgTarget
+        ? PostgresRegistryStore.open(pgTarget.profile, { password: pgTarget.password, max: 2 })
+        : await RegistryStore.openOrCreate({ ...fromConnectionProfile(profile), database: coords!.database });
       try {
         const s = clack.spinner();
         s.start('Reading what this repo holds…');
         const plan = await planDropRepo(reg, repoId, {
           // Fallback when the registry has no row: the derived default name,
           // so an orphaned graph database can still be dropped.
-          localGraphDatabase: defaultSpannerDatabaseId(repoId),
+          localGraphDatabase: pgTarget ? pgCfg.defaultPgSchemaId(repoId) : defaultSpannerDatabaseId(repoId),
         });
         s.stop('Plan ready');
 
@@ -1341,7 +1343,9 @@ program
 
         const result = await executeDropRepo({
           reg,
-          openGraph: graphOpener({ ...fromConnectionProfile(profile), database: 'placeholder' }),
+          openGraph: pgTarget
+            ? graphOpener({ engine: 'postgres', conn: pgTarget.profile, schema: 'placeholder' })
+            : graphOpener({ ...fromConnectionProfile(profile), database: 'placeholder' }),
           // The drop-verification (zombie-burn) loop compensates for Spanner
           // Omni's lazy DropDatabase, which can resurrect old storage on a
           // same-name create. Real Cloud Spanner drops durably, so the
@@ -1899,13 +1903,13 @@ async function runStatusPortal(
 ): Promise<void> {
   const { resolveRegistryCoords } = await import('../db/attach-resolver');
   const { fromConnectionProfile, toConnectionProfile } = await import('../db/connection-profile');
-  if ((await import('../db/pg-config')).isPgSelected()) {
-    error('The status portal is not available on PostgreSQL yet. Use `spannercg status` inside a repo, or query the registry schema directly.');
-    process.exitCode = 1;
-    return;
+  const pgCfg = await import('../db/pg-config');
+  let pgTarget: ReturnType<typeof pgCfg.resolvePgProfile> = null;
+  if (pgCfg.isPgSelected()) {
+    try { pgTarget = pgCfg.resolvePgProfile(); } catch (e) { error(e instanceof Error ? e.message : String(e)); process.exitCode = 1; return; }
   }
-  const registryConfig = resolveRegistryCoords();
-  if (!registryConfig) {
+  const registryConfig = pgTarget ? null : resolveRegistryCoords();
+  if (!registryConfig && !pgTarget) {
     error(
       'No Spanner instance is configured on this machine. Run `spannercg setup` once ' +
       '(or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni); after that the portal works from any directory.',
@@ -1914,9 +1918,10 @@ async function runStatusPortal(
     return;
   }
 
-  const { collectPortalData } = await import('../portal/collect');
-  const collect = () =>
-    collectPortalData({ registry: registryConfig, project: registryConfig.gcpProjectId ?? null, nowMs: Date.now() });
+  const { collectPortalData, collectPortalDataPg } = await import('../portal/collect');
+  const collect = () => pgTarget
+    ? collectPortalDataPg({ profile: pgTarget.profile, password: pgTarget.password, nowMs: Date.now() })
+    : collectPortalData({ registry: registryConfig!, project: registryConfig!.gcpProjectId ?? null, nowMs: Date.now() });
 
   if (options.dashboard) {
     const { startDashboard } = await import('../portal/dashboard');
@@ -1928,15 +1933,18 @@ async function runStatusPortal(
     // selected repo's graph database (no CLI child, no daemon) — symbol
     // search and autocomplete are index-backed queries answering in
     // milliseconds. One cached store per graph database, closed on Ctrl-C.
-    const searchStores = new Map<string, ReturnType<typeof SpannerStore.open>>();
+    const { PostgresStore } = await import('../db/postgres-store');
+    const searchStores = new Map<string, ReturnType<typeof SpannerStore.open> | ReturnType<typeof PostgresStore.open>>();
     const hintCache = new Map<string, Promise<{ symbol: string | null }>>();
     const storeFor = (db: string) => {
       let st = searchStores.get(db);
       if (!st) {
-        st = SpannerStore.open({
-          ...fromConnectionProfile(toConnectionProfile(registryConfig)),
-          database: db,
-        });
+        st = pgTarget
+          ? PostgresStore.open({ engine: 'postgres', conn: pgTarget.profile, schema: db }, { password: pgTarget.password, max: 2 })
+          : SpannerStore.open({
+            ...fromConnectionProfile(toConnectionProfile(registryConfig!)),
+            database: db,
+          });
         searchStores.set(db, st);
       }
       return st;
@@ -2030,26 +2038,31 @@ program
     {
       const { resolveRegistryCoords } = await import('../db/attach-resolver');
       const { formatSpannerBackendLabel } = await import('../db/connection-profile');
-      const pgSel = (await import('../db/pg-config')).isPgSelected();
-      const coords = pgSel ? null : resolveRegistryCoords();
-      if (pgSel && options.repo) {
-        error('`status --repo` is not available on PostgreSQL yet.');
-        process.exit(1);
+      const pgCfg = await import('../db/pg-config');
+      let pgTarget: ReturnType<typeof pgCfg.resolvePgProfile> = null;
+      if (pgCfg.isPgSelected()) {
+        try { pgTarget = pgCfg.resolvePgProfile(); } catch (e) { error(e instanceof Error ? e.message : String(e)); process.exit(1); }
       }
-      if (!coords && options.repo) {
+      const coords = pgTarget ? null : resolveRegistryCoords();
+      if (!coords && !pgTarget && options.repo) {
         error('No shared instance is configured — `--repo` reads from the shared instance. Run `spannercg setup` once (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
         process.exit(1);
       }
-      if (coords) {
-        const backendLabel = formatSpannerBackendLabel(coords);
-        const { collectPortalData } = await import('../portal/collect');
+      if (coords || pgTarget) {
+        const backendLabel = pgTarget ? `postgres @ ${pgCfg.formatPgLabel(pgTarget.profile)}` : formatSpannerBackendLabel(coords!);
+        const { collectPortalData, collectPortalDataPg } = await import('../portal/collect');
         const { renderInstanceStatus, renderRepoDetail, matchRepo, instanceStatusJson } = await import('../portal/text-status');
         let data;
         try {
-          data = await collectPortalData({ registry: coords, project: coords.gcpProjectId ?? null, nowMs: Date.now() });
+          data = pgTarget
+            ? await collectPortalDataPg({ profile: pgTarget.profile, password: pgTarget.password, nowMs: Date.now() })
+            : await collectPortalData({ registry: coords!, project: coords!.gcpProjectId ?? null, nowMs: Date.now() });
         } catch (err) {
           const { authErrorHint } = await import('../db/spanner-preflight');
-          const msg = authErrorHint(err) ?? (err instanceof Error ? err.message : String(err));
+          const { pgConnectionHint: pgConnHint } = await import('../db/pg-preflight');
+          const msg = pgTarget
+            ? (pgCfg.redactSecret(pgConnHint(err, pgTarget.profile) ?? (err instanceof Error ? err.message : String(err)), pgTarget.password))
+            : (authErrorHint(err) ?? (err instanceof Error ? err.message : String(err)));
           error(`Could not reach the shared instance (${backendLabel}): ${msg}`);
           process.exit(1);
         }

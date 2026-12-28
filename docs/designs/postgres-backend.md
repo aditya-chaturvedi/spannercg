@@ -102,7 +102,21 @@ Engine selection is environment first, then the machine config (`config.json`, w
 - Preflight runs before any write; an unreachable server writes nothing.
 - `setup`: needs CREATE on the database, bootstraps the registry, with `--create-roles` creates roles and prints the `GRANT` lines; a login without CREATEROLE gets a typed message and nothing is saved.
 - `connect`: runs the real read path (`probePgRegistry` lists the registry) and maps 28P01 to the password remedy, 42501 to the exact `GRANT cg_reader TO "<user>"`, 3F000/42P01 to "no registry", connection errors to the network/SSL hint. Nothing is saved on failure. Provisions nothing.
-- `drop-repo` and the instance `status` portal print a clear "not available on PostgreSQL yet" instead of the Spanner "no instance configured" error.
+
+### 4.3 `status`, the dashboard and `drop-repo` on PostgreSQL
+
+- `portal/collect.ts` gained `collectPortalDataPg` (registry schema plus one `PostgresStore` per repo, same `PortalData` shape; both adapters share `sampleFromStore`). `InstanceSummary.backend` can be `postgres`; the text and HTML renderers print the PostgreSQL label and "PostgreSQL:" location instead of the Spanner/GCP lines. Spanner rendering is unchanged (the `isOmniConfig` checks became the equivalent `backend === 'omni'`).
+- `status`, `status --json`, `status --repo`, and `status --dashboard` (search, suggest, file view and graph all run against `PostgresStore`) resolve the engine like every other command.
+- `drop-repo` opens `PostgresRegistryStore` and uses the already engine-neutral `planDropRepo`/`executeDropRepo` (graph schema dropped before its registry row; the Omni zombie-burn loop stays Spanner-only). Repeating it is harmless.
+- Tool handlers answer a PostgreSQL outage (connection, transient, missing schema/table, rejected credentials) **success-shaped** with PostgreSQL wording, like `SpannerBackendError`; found by the ported failure matrix (F7: a repo dropped while its handle was warm returned `isError`).
+
+### 4.2 IAM database authentication (`src/db/pg-iam.ts`)
+
+`PgConnectionProfile` gained `auth?: 'password' | 'iam'` and `awsRegion?` (env `SPANNERCG_PG_AUTH`, `SPANNERCG_PG_AWS_REGION`; config `postgres.auth`/`awsRegion`; CLI `--pg-auth`, `--pg-aws-region`). With `auth: 'iam'`, `PgPool` passes node-postgres an async password function: `createIamTokenProvider` builds an `@aws-sdk/rds-signer` `Signer` lazily on first use, mints a token (15-minute validity) and caches it for 10 minutes; concurrent connections share one in-flight signature, a failure is explained (credentials, `rds-db:connect`) and not cached. The latest token is remembered by the pool so error text is scrubbed of it. The region is explicit, else `AWS_REGION`/`AWS_DEFAULT_REGION`, else parsed from an `*.<region>.rds.amazonaws.com` host.
+- `@aws-sdk/rds-signer` is an **optional peer dependency**, `require`d only in `pg-iam.ts`; a missing package gives an install hint.
+- `resolvePgProfile` rejects `sslmode=disable` with IAM and drops any password. `serializePgWorkerProfile` carries `auth`/`awsRegion` (never a token), and each forked push worker mints its own tokens from the AWS environment it inherits, so a long push survives token expiry.
+- `setup`/`connect --pg-auth iam` use no password, say so, and map a login failure to the AWS remedy.
+- **Not verified against real RDS/Aurora.** Tests replace the signer with a fake that returns a real login's password, which exercises the production pool path (async password function, per-connection minting, caching, scrubbing, stores working through it).
 
 ## 5. Connection layer (`src/db/postgres-client.ts`)
 
@@ -242,6 +256,7 @@ Note: `pushGraphToSpannerAuto` has no caller outside its own module; the product
 - `CodeGraph.openAttachedFromConfig` accepts either engine; a PostgreSQL-specific "no graph yet" message. `CodeGraph.isRemoteServing()` is a plain predicate, separate from traversal capability (`getRemoteGraphOps()`).
 - `src/mcp/repo-router.ts` and `engine.ts`: `RepoRouter` accepts a PostgreSQL registry; `resolveRouterRegistry` is used by `engine.ts` and the CLI router. Attach resolves by repo identity through the registry, or by the schema pin.
 - `src/context/index.ts` is typed as `RemoteGraphStore` (no `SpannerStore` cast). `drop-repo.ts` takes a structural `DropGraphHandle`, and `graphOpener`/`graphCreator` accept either engine; the graph schema is dropped before its registry row.
+- `PgPool` sets `allowExitOnIdle: true`: before this, a CLI command that did not close its cross-repo router (`node --repo`) lingered for the pool's 30 s idle timeout after printing its answer (found by the `cli-cross-repo-pg` port; 30 s to 0.2 s).
 - `src/bin/codegraph.ts`: PostgreSQL error hints (`pgConnectionHint`) instead of Spanner classification; `shouldDefaultNoLocalState` is true for a PostgreSQL pin (`SPANNERCG_PG_SCHEMA` plus coordinates); `indexPreflight` has a PostgreSQL bind block (`backendLabel()`, `defaultPgSchemaId`); the "repo already registered" gate uses `openRegistryReader`; stateless sync uses `openGraphStore`/`graphNameOf`.
 
 ## 11. Source change map
@@ -325,6 +340,12 @@ Graph store
 | `postgres-traversal-pg` (5) | Directed closure on a seeded 1,500-node graph with cycles, dangling targets and a hub: the recursive CTE equals a JS oracle in both directions, with kind filters and depth bounds; the BFS fallback equals the same oracle; a 1 ms statement timeout on the hub degrades to BFS and still answers; the visited cap yields a subset without error; a non-timeout error is not swallowed |
 | `postgres-roles-pg` (5) | Roles are created idempotently; a reader reads the registry and graphs and gets 42501 on every write; a login without a role gets 42501 on read; a graph created by one writer is at once readable by the reader and writable by a second writer, owned by `cg_writer`; a login without CREATEROLE gets a typed error and nothing is created. Uses the direct URL |
 | `postgres-setup-pg` (5) | The real built CLI: admin `setup --create-roles` (config has coordinates, mode 0600, no password, password not in output); `connect` as a role-less login is refused with the `GRANT` remedy and saves nothing; after the grant `connect` succeeds; a wrong password is reported without leaking it; a writer indexes using only the machine config and `SPANNERCG_PG_PASSWORD` and a reader then sees the repo. Needs `dist/` and the direct URL |
+| `postgres-iam.test.ts` (12) | Region resolution; token caching, shared in-flight mint, refresh after the TTL; failure explained and not cached; selection and worker-profile round trip without a secret; flag validation; `connect --pg-auth iam` uses no password and saves auth and region; the IAM login remedy |
+| `postgres-iam-pg` (3) | The pool authenticates through the async token function on a real server (one token shared across the pool), the registry and a graph work through it, a rejected token fails without echoing it |
+| `postgres-portal-pg` (6) | `collectPortalDataPg`; the real CLI `status --json`, text and `--repo` from any directory with only the machine config; unknown `--repo` lists what exists; `drop-repo` refuses without `--yes`, then drops the schema and registry rows, repeatably |
+| `multi-repo-explore-pg` (6) | Port of `multi-repo-explore-omni`: three repos, MCP local/remote/suffix, `list_repos`, CLI equals MCP, contamination both ways |
+| `cross-repo-failures-pg` (20) | Port of `cross-repo-failures-omni` F1 to F20 (F19 is the PostgreSQL counterpart: a vanished table) |
+| `cli-cross-repo-pg` (10) | Port of `cli-cross-repo-omni`: `query/node/callers/callees/impact/files/affected --repo`, local path, unknown repo, and a bare directory configured only by `connect` |
 | `postgres-attach-pg` (9) | Attach by schema pin and by registry identity, preflight hints, router, per-request memo reset |
 
 Push pipeline and CLI
@@ -345,7 +366,7 @@ Matrix: PG 15 and 17 by direct and PgBouncer. Steps: `npm ci`, `npm run build` (
 ### 12.4 Test cases deliberately not ported
 - `batched-ref-cleanup`: a backend-independent resolver test over local SQLite; nothing to port.
 - `batchwrite-idempotency`, `-byte-cap`, `-recovery`: they test Spanner BatchWrite mutation groups. The PostgreSQL equivalents are the `ctid`/`xmin` no-op test, the duplicate-id handling, the interrupted-push test, and the SIGKILL test.
-- Not yet ported: the cross-repo PostgreSQL variants of `cross-repo-*`, `cli-cross-repo`, `multi-repo-explore` (the `*-omni` suites), a real server-side lock-holding test for the `stampMetadataAtomic` `FOR SHARE` guard (the current test checks ordering), and a `delete-files-concurrent` port beyond the concurrent delete-and-store test.
+- Not yet ported: the cross-repo PostgreSQL variants of `cross-repo-*`, `cli-cross-repo`, `multi-repo-explore` (the `*-omni` suites), and a `delete-files-concurrent` port beyond the concurrent delete-and-store test. `cross-repo-mcp-omni` is covered by `multi-repo-explore-pg` and the failure matrix rather than ported. The `stampMetadataAtomic` guard now has a real server-side lock test in `postgres-store-pg` (a concurrent CAS is observed waiting on a lock in `pg_stat_activity` until the stamp commits; the guard callback may be async for this).
 
 ## 13. Verification results
 
@@ -355,6 +376,7 @@ Matrix: PG 15 and 17 by direct and PgBouncer. Steps: `npm ci`, `npm run build` (
 | All PostgreSQL suites | Pass on PG 15, PG 17, and behind PgBouncer |
 | Deterministic CI gate run locally as CI runs it | 13 suite files, 100 tests, passes on PG 15 direct (earlier 11 files, 86 tests, also behind PgBouncer). The search, traversal, store and parity suites (54 tests) also pass on PG 17 and behind PgBouncer, and the parity suite with the shim off passes 17 of 17 on PG 15 and PgBouncer |
 | Chaos gate | 26 tests pass (ledger chaos 25 seeds + graph chaos 8 rounds); graph chaos also 12 rounds on PG 15 direct and behind PgBouncer |
+| P7 (portal, drop-repo, IAM, test ports) | Deterministic gate on PG 15: 20 suite files, 156 tests. The new and changed suites (8 files, 79 tests) also pass on PG 17 and behind PgBouncer with the direct URL. Full suite: 3 timing/environment failures under whole-suite load, each passing alone or failing on clean `main` (`daemon-socket-fallback`, `mcp-unindexed` initialize 5 s timeout); an architecture-guard failure found in the full run (`drop-repo` Omni gate text) was fixed and re-run green |
 | P6 full run (PG 15 env) | Deterministic gate 15 files, 110 tests; full suite 3089 passed, 1 failed (`daemon-socket-fallback`, also fails on clean `main`), 300 skipped; `tsc` clean; architecture guards pass |
 | P6 setup/connect and roles | `postgres-setup.test.ts` 24, `postgres-roles-pg` 5 and `postgres-setup-pg` 5 pass on PG 15; roles also on PG 17 and with the PgBouncer test URL plus the direct URL |
 | Full suite (PG 15 env), after the native search work | 3054 passed, 2 failed, 300 skipped. The failures are `daemon-socket-fallback`, which also fails on clean `main`, and one `watcher.test.ts` file-watch timing test that fails under whole-suite load and passes alone (3 of 3). `mcp-initialize` failed once in an earlier run for the same reason |
@@ -366,17 +388,30 @@ Not verified
 - Aurora/RDS specifics (IAM auth token expiry in pools, `pg_trgm` install rights), real TLS, network latency beyond loopback.
 - Shim startup time and memory at 500k, 1M, and 2M nodes (the fetch alone is about 11 s at 2M nodes; FTS5 build time and temp-file size were not measured).
 
+Shim measurements (synthetic rows with typical name, path, signature and docstring text; `SearchShim.build` in a fresh Node process; Apple silicon laptop; RSS includes the transient input row array, so it is the startup peak, not steady state):
+
+| Nodes | Tier | Build time | RSS after build | Search latency (single word / multi-word) |
+|---|---|---|---|---|
+| 100k | memory | 1.1 s | 284 MB | 1.2 ms / 44 ms |
+| 500k | disk | 9.0 s | 838 MB | 1.2 ms / 278 ms |
+| 1M | disk | 22.4 s | 1.4 GB | 8 ms / 1.06 s |
+| 2M | disk | 46.4 s | 2.4 GB | 1.3 ms / 1.27 s |
+
+Add the row fetch (about 11 s at 2M nodes from a local PostgreSQL) for a cold start of roughly 1 minute at 2M nodes. The owner's decision to keep the shim on at every size stands; this is the cost it carries. The multi-word queries (broad OR-style terms matching many symbols) are the slow case above 500k, and are exactly where the native PostgreSQL search (`SPANNERCG_NO_SEARCH_SHIM=1`) is the better choice. No behavior was changed.
+
 ## 14. Known gaps and roadmap
 
 | Item | State |
 |---|---|
 | Native `tsvector`/`pg_trgm` search, fallback only, never auto-selected over the shim | Built (section 7.3). Open: `pg_trgm` on RDS/Aurora/Cloud SQL, ranking on a real repository (the golden set is synthetic), `portal/collect.ts` code search |
 | Recursive-CTE flow witnesses | Evaluated and rejected on measurement (section 7.4); BFS ships. Closure gained a BFS timeout fallback |
-| `setup`/`connect --backend postgres`, roles and grants, `config.json` engine field, redaction, user guide (`postgres.md`) | Built (section 4.1). Open: IAM authentication |
-| `portal/collect.ts`, the instance `status` portal, `drop-repo` and the search-store openers still call the Spanner store directly (they print a clear PostgreSQL message); `memory-mirror.ts` is dead code | Open |
+| `setup`/`connect --backend postgres`, roles and grants, `config.json` engine field, redaction, user guide (`postgres.md`) | Built (section 4.1) |
+| IAM database authentication | Built (section 4.2); verified only with a fake signer, not real RDS/Aurora |
+| `status`, dashboard, `drop-repo` | Built (section 4.3). `memory-mirror.ts` is dead code |
+| Agent text that says "Spanner" when source bodies are not stored (`tools.ts`, three sites) | Open (cosmetic on PostgreSQL) |
 | COPY fast path and an optional transaction-granular fence | Deferred; unnest meets the measured baseline |
 | Wire multi-process workers into the production `pushToSpanner` path | Not done (changes Spanner behavior) |
-| Shim memory/startup measurements, cross-repo test ports, real lock-holding test for the stamp guard | Open |
+| Shim memory/startup measurements | Measured (section 13); no change made |
 | Managed AWS offering (Terraform, IAM-token auth, query gateway) | Out of scope |
 
 ## 15. Decision log
@@ -400,6 +435,9 @@ Not verified
 17. **Roles are NOLOGIN groups; the tool never creates logins or passwords.** Credentials stay with the customer's identity system; `setup` prints the `GRANT` lines. Auto-grant on schema creation is best effort and silent so it can never fail a push.
 18. **The machine config never holds a password.** A password in a URL is used once and not kept.
 19. **`connect` verifies with the real read path**, not a connection test, so the message names the step that fixes it.
+20. **IAM authentication through an async password function and an optional peer dependency**, not a bundled AWS SDK or a hand-rolled SigV4 signer: the SDK owns the credential chain (SSO, profiles, instance roles), and installs that do not use IAM carry no AWS code.
+21. **PostgreSQL outages are answered success-shaped in tool handlers**, mirroring `SpannerBackendError`, but only for environmental classes (connection, transient, missing schema/table, rejected credentials) so a genuine query bug is still reported as an error.
+22. **The `stampMetadataAtomic` guard callback may be async** (needed for a real lock-holding test; widening the parameter changes nothing for existing callers).
 
 ## Appendix A: how the design was reviewed
 A proposer agent wrote the plan; a challenger agent attacked it against the code (19 findings: two blockers, nine major), all accepted and re-checked. Facts that changed the plan: `memory-mirror.ts` is dead code (attach mode is `SpannerStore` + `SearchShim` + `BatchingStore`); the seam is wider than `GraphStore`; `BatchingStore` rejects `gql*` when the inner store lacks them. No separate outside-model read was run. A council that accepts every finding produces less adversarial tension than ideal; the three points where the sides did not converge (shim size, edge foreign key, scope of the traversal operations) were settled by the owner and by the spike.

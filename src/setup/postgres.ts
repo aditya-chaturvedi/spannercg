@@ -52,6 +52,8 @@ export interface PgSetupFlags {
   pgUser?: string;
   pgSslmode?: string;
   pgSslCa?: string;
+  pgAuth?: string;
+  pgAwsRegion?: string;
   registrySchema?: string;
   createRoles?: boolean;
   // Spanner flags, accepted only to reject the combination.
@@ -71,7 +73,7 @@ export type PgFlagValidation = { ok: true; engaged: boolean } | { ok: false; err
 export function validatePgSetupFlags(f: PgSetupFlags): PgFlagValidation {
   const backend = f.backend?.trim().toLowerCase();
   const hasPgFlag = Boolean(f.pgUrl || f.pgHost || f.pgPort || f.pgDatabase || f.pgUser || f.pgSslmode || f.pgSslCa
-    || f.registrySchema || f.createRoles);
+    || f.pgAuth || f.pgAwsRegion || f.registrySchema || f.createRoles);
   const isPg = backend === 'postgres' || backend === 'postgresql' || backend === 'pg';
   if (!isPg && !hasPgFlag) return { ok: true, engaged: false };
   if (backend && !isPg) {
@@ -88,6 +90,11 @@ export function validatePgSetupFlags(f: PgSetupFlags): PgFlagValidation {
     if (f.pgPort !== undefined) portOf(f.pgPort);
     if (f.pgSslmode !== undefined) sslOf(f.pgSslmode);
     if (f.registrySchema) assertPgIdentifier(f.registrySchema, 'registry schema');
+    const auth = f.pgAuth !== undefined ? authOf(f.pgAuth) : undefined;
+    if (f.pgAwsRegion && auth !== 'iam') return { ok: false, error: '--pg-aws-region only applies with --pg-auth iam.' };
+    if (auth === 'iam' && f.pgSslmode !== undefined && sslOf(f.pgSslmode) === 'disable') {
+      return { ok: false, error: 'IAM authentication requires SSL: use --pg-sslmode require or verify-full.' };
+    }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -98,6 +105,11 @@ function portOf(raw: string): number {
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 1 || n > 65535) throw new PgConfigError(`invalid --pg-port '${raw}'`);
   return n;
+}
+function authOf(raw: string): 'password' | 'iam' {
+  const v = raw.trim().toLowerCase();
+  if (v === 'password' || v === 'iam') return v;
+  throw new PgConfigError(`unsupported --pg-auth '${raw}': use password or iam`);
 }
 function sslOf(raw: string): PgSslMode {
   const v = raw.trim().toLowerCase();
@@ -133,6 +145,9 @@ export function pgProbeRemedy(r: Extract<PgProbeResult, { ok: false }>, profile:
   const label = formatPgLabel(profile);
   switch (r.code) {
     case 'UNAUTHENTICATED':
+      if (profile.auth === 'iam') {
+        return `PostgreSQL rejected the IAM token for ${label}. Check your AWS credentials (AWS_PROFILE), that the role has rds-db:connect for "${profile.user}", and that the database user was granted rds_iam.`;
+      }
       return `PostgreSQL rejected the login for ${label}. Set SPANNERCG_PG_PASSWORD (or PGPASSWORD) to your password and re-run.`;
     case 'PERMISSION_DENIED':
       return `"${profile.user}" cannot read the registry schema "${profile.registrySchema}". Ask your platform team to run:\n  ${pgMembershipSql(profile.user, 'reader')}`;
@@ -174,9 +189,9 @@ export async function probePgRegistry(profile: PgConnectionProfile, password: st
 function fromFlags(f: PgSetupFlags): { profile: Partial<PgConnectionProfile>; urlPassword?: string } | null {
   if (f.pgUrl) {
     const { profile, password } = parsePgUrl(f.pgUrl);
-    return { profile: { ...profile, ...(f.registrySchema ? { registrySchema: f.registrySchema } : {}) }, urlPassword: password };
+    return { profile: { ...profile, ...(f.registrySchema ? { registrySchema: f.registrySchema } : {}), ...(f.pgAuth ? { auth: authOf(f.pgAuth) } : {}), ...(f.pgAwsRegion ? { awsRegion: f.pgAwsRegion.trim() } : {}) }, urlPassword: password };
   }
-  if (!(f.pgHost || f.pgPort || f.pgDatabase || f.pgUser || f.pgSslmode || f.pgSslCa || f.registrySchema)) return null;
+  if (!(f.pgHost || f.pgPort || f.pgDatabase || f.pgUser || f.pgSslmode || f.pgSslCa || f.pgAuth || f.pgAwsRegion || f.registrySchema)) return null;
   return {
     profile: {
       ...(f.pgHost ? { host: f.pgHost.trim() } : {}),
@@ -185,6 +200,8 @@ function fromFlags(f: PgSetupFlags): { profile: Partial<PgConnectionProfile>; ur
       ...(f.pgUser ? { user: f.pgUser.trim() } : {}),
       ...(f.pgSslmode ? { sslmode: sslOf(f.pgSslmode) } : {}),
       ...(f.pgSslCa ? { sslRootCert: f.pgSslCa.trim() } : {}),
+      ...(f.pgAuth ? { auth: authOf(f.pgAuth) } : {}),
+      ...(f.pgAwsRegion ? { awsRegion: f.pgAwsRegion.trim() } : {}),
       ...(f.registrySchema ? { registrySchema: f.registrySchema } : {}),
     },
   };
@@ -194,6 +211,8 @@ const toGlobal = (p: PgConnectionProfile): GlobalPostgresConfig => ({
   host: p.host, port: p.port, database: p.database, user: p.user, sslmode: p.sslmode,
   ...(p.sslRootCert ? { sslRootCert: p.sslRootCert } : {}),
   registrySchema: p.registrySchema,
+  ...(p.auth === 'iam' ? { auth: 'iam' as const } : {}),
+  ...(p.auth === 'iam' && p.awsRegion ? { awsRegion: p.awsRegion } : {}),
 });
 
 export async function runPostgresSetup(deps: PgSetupDeps): Promise<PgSetupResult> {
@@ -211,7 +230,7 @@ export async function runPostgresSetup(deps: PgSetupDeps): Promise<PgSetupResult
     return { status: 'invalid' };
   }
   const draft: Partial<PgConnectionProfile> = {
-    ...(saved ? { host: saved.host, port: saved.port, database: saved.database, user: saved.user, sslmode: saved.sslmode, sslRootCert: saved.sslRootCert, registrySchema: saved.registrySchema } : {}),
+    ...(saved ? { host: saved.host, port: saved.port, database: saved.database, user: saved.user, sslmode: saved.sslmode, sslRootCert: saved.sslRootCert, registrySchema: saved.registrySchema, auth: saved.auth, awsRegion: saved.awsRegion } : {}),
     ...(given?.profile ?? {}),
   };
   if (!saved && existing.backend && !given) {
@@ -258,12 +277,20 @@ export async function runPostgresSetup(deps: PgSetupDeps): Promise<PgSetupResult
     host: draft.host, port: draft.port ?? PG_DEFAULT_PORT, database: draft.database, user: draft.user ?? 'postgres',
     sslmode: draft.sslmode ?? 'require', ...(draft.sslRootCert ? { sslRootCert: draft.sslRootCert } : {}),
     registrySchema: draft.registrySchema ?? PG_DEFAULT_REGISTRY_SCHEMA,
+    ...(draft.auth === 'iam' ? { auth: 'iam' as const } : {}),
+    ...(draft.auth === 'iam' && draft.awsRegion ? { awsRegion: draft.awsRegion } : {}),
   };
+  const iam = profile.auth === 'iam';
+  if (iam && profile.sslmode === 'disable') {
+    prompt.error('IAM authentication requires SSL: use sslmode require or verify-full.');
+    return { status: 'invalid' };
+  }
 
   // 2 · Password: environment only. One in the URL is used for this run and not kept.
-  const envPassword = pgPasswordFromEnv(env);
-  const password = envPassword ?? given?.urlPassword;
-  if (given?.urlPassword && envPassword === undefined) {
+  const envPassword = iam ? undefined : pgPasswordFromEnv(env);
+  const password = iam ? undefined : (envPassword ?? given?.urlPassword);
+  if (iam) prompt.info('Using IAM database authentication: a short-lived token is minted from your AWS credentials for each connection (no password is used or saved).');
+  if (!iam && given?.urlPassword && envPassword === undefined) {
     prompt.info('The password in the URL is used for this run only. It is not saved; set SPANNERCG_PG_PASSWORD (or PGPASSWORD) for later commands.');
   }
 
@@ -272,7 +299,7 @@ export async function runPostgresSetup(deps: PgSetupDeps): Promise<PgSetupResult
   const pre = await prompt.task(`Checking ${formatPgLabel(profile)}…`, () => preflight(profile, password));
   if (!pre.ok) {
     prompt.error(pre.error ?? `Could not reach ${formatPgLabel(profile)}.`);
-    if (password === undefined) prompt.error('No password is set: export SPANNERCG_PG_PASSWORD (or PGPASSWORD) and re-run.');
+    if (!iam && password === undefined) prompt.error('No password is set: export SPANNERCG_PG_PASSWORD (or PGPASSWORD) and re-run.');
     return { status: 'unreachable' };
   }
   prompt.info(`Connected to PostgreSQL ${pre.serverVersion ?? ''}.`.replace(' .', '.'));
@@ -321,7 +348,7 @@ export async function runPostgresSetup(deps: PgSetupDeps): Promise<PgSetupResult
 
   // 5 · Persist coordinates (never credentials).
   const file = deps.writePostgres(toGlobal(profile));
-  prompt.info(`Saved to ${file}. Credentials stay in your environment: export SPANNERCG_PG_PASSWORD (or PGPASSWORD).`);
+  prompt.info(`Saved to ${file}. ${iam ? 'Credentials come from your AWS environment at connect time.' : 'Credentials stay in your environment: export SPANNERCG_PG_PASSWORD (or PGPASSWORD).'}`);
 
   if (deps.installAgents && !deps.nonInteractive && !setup) {
     const yes = await prompt.confirm({ message: 'Add the spannercg server to your coding agents now?', initialValue: true });

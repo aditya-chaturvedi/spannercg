@@ -23,6 +23,7 @@
 
 import { CodeGraphPackageVersion } from '../mcp/version';
 import { PgConfigError, redactSecret, type PgConnectionProfile } from './pg-config';
+import { createIamTokenProvider } from './pg-iam';
 
 // ---------------------------------------------------------------------------
 // Minimal structural types for `pg`
@@ -241,7 +242,7 @@ const HEALTH_TTL_MS = 1_000;
 /** A pool plus the error mapping and transaction helper every store shares. */
 export class PgPool {
   private readonly pool: PgPoolLike;
-  private readonly secret: string | undefined;
+  private secret: string | undefined;
   private readonly key: string;
 
   constructor(readonly profile: PgConnectionProfile, opts: PgPoolOptions = {}) {
@@ -253,17 +254,26 @@ export class PgPool {
       port: profile.port,
       database: profile.database,
       user: profile.user,
-      password: opts.password,
+      // IAM: an async password function mints (and caches) a token per physical connection.
+      password: profile.auth === 'iam' ? this.iamPassword(profile) : opts.password,
       ssl: sslConfig(profile),
       max: opts.max ?? Math.max(1, Number(process.env.SPANNERCG_PG_POOL_MAX ?? 8) || 8),
       application_name: `spannercg/${CodeGraphPackageVersion}`,
       query_timeout: opts.queryTimeoutMs,
       connectionTimeoutMillis: 10_000,
       idleTimeoutMillis: 30_000,
+      // Idle pooled connections must not keep a CLI process alive for the idle timeout after its work is done.
+      allowExitOnIdle: true,
       types: buildTypes(mod),
     });
     // An idle client erroring must not crash the process.
     this.pool.on('error', () => { healthCache.delete(this.key); });
+  }
+
+  /** IAM password function; remembers the latest token so error text can be scrubbed of it. */
+  private iamPassword(profile: PgConnectionProfile): () => Promise<string> {
+    const get = createIamTokenProvider(profile);
+    return async () => { const t = await get(); this.secret = t; return t; };
   }
 
   private mapErr(err: unknown): PgBackendError {

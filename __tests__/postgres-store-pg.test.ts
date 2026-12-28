@@ -17,6 +17,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import type { Edge, EdgeKind, FileRecord, Node, NodeKind } from '../src/types';
 import { PostgresStore } from '../src/db/postgres-store';
 import { quotePgIdent } from '../src/db/pg-config';
+import { PgPool } from '../src/db/postgres-client';
 import { isNotFound } from '../src/storage/errors';
 import { describePg, openTestGraph, pgTestTarget, uniqueSchema, requirePg } from './helpers/pg-test-env';
 
@@ -373,6 +374,41 @@ describePg('PostgresStore bodies, bulk push, unresolved refs, fence interleave',
       expect(await store.getMetadata('agg_c')).toBe('3');
       expect(await store.getMetadata('fence')).toBe('3');
     } finally { await cleanup(); }
+  });
+
+  it('stampMetadataAtomic really holds the guard row: a CAS on the fence is blocked at the server until the stamp commits', async () => {
+    const { store, cleanup } = await openTestGraph({ max: 10 });
+    const { profile, password } = pgTestTarget('public');
+    const watcher = new PgPool(profile, { password, max: 1 });
+    try {
+      await store.setMetadata('fence', '2');
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      let held!: () => void;
+      const guardHeld = new Promise<void>((r) => { held = r; });
+      const stamp = store.stampMetadataAtomic({ agg_c: '3' }, {
+        key: 'fence',
+        expect: async (c: string | null) => { held(); await gate; return c === '2'; }, // the txn (and its FOR SHARE) stays open here
+      });
+      await guardHeld;
+      let casDone = false;
+      const cas = store.casMetadata('fence', '3', () => true).then((ok) => { casDone = true; return ok; });
+      // Server-side evidence: a backend is waiting on a lock for the FOR UPDATE, and the CAS has not finished.
+      let waiting = 0;
+      for (let i = 0; i < 40 && waiting === 0; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        waiting = Number((await watcher.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query ILIKE '%FOR UPDATE%'`
+        )).rows[0]?.n ?? 0);
+      }
+      expect(waiting).toBeGreaterThan(0);
+      expect(casDone).toBe(false);
+      release();
+      expect(await stamp).toBe(true);
+      expect(await cas).toBe(true);
+      expect(await store.getMetadata('agg_c')).toBe('3');
+      expect(await store.getMetadata('fence')).toBe('3');
+    } finally { await watcher.end().catch(() => undefined); await cleanup(); }
   });
 });
 

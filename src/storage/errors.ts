@@ -38,3 +38,22 @@ export function isNotFound(err: unknown): boolean {
 export function isAlreadyExists(err: unknown): boolean {
   return backendCodeOf(err) === GRPC_ALREADY_EXISTS;
 }
+
+/**
+ * A failure from the PostgreSQL backend (`PgBackendError`), recognised by name so callers outside the
+ * storage layer never import the driver module. Its `grpcCode` carries the storage-neutral meaning.
+ */
+export function isPgBackendError(err: unknown): err is Error & { grpcCode?: number; sqlstate?: string; transient?: boolean; connection?: boolean } {
+  return err instanceof Error && err.name === 'PgBackendError';
+}
+
+/**
+ * A PostgreSQL failure that is an environmental condition, not a programming error: connection or
+ * transient failures, a missing schema/table (a repo dropped or mid-rebuild), or rejected credentials.
+ * Tool handlers answer these success-shaped so an agent retries instead of abandoning the toolset.
+ */
+export function isPgOutage(err: unknown): err is Error & { grpcCode?: number; sqlstate?: string } {
+  if (!isPgBackendError(err)) return false;
+  return err.grpcCode === GRPC_NOT_FOUND || err.transient === true || err.connection === true
+    || (typeof err.sqlstate === 'string' && (err.sqlstate.startsWith('28') || err.sqlstate.startsWith('53') || err.sqlstate.startsWith('57')));
+}

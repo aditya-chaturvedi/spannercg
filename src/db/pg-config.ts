@@ -34,6 +34,10 @@ export interface PgConnectionProfile {
   sslRootCert?: string;
   /** Schema that holds the registry tables. */
   registrySchema: string;
+  /** `iam`: the password is an RDS/Aurora IAM token minted at connect time (see pg-iam.ts). Default: a password. */
+  auth?: 'password' | 'iam';
+  /** AWS region for IAM token signing (else AWS_REGION, else parsed from an RDS host name). */
+  awsRegion?: string;
 }
 
 /** Graph backend config for PostgreSQL: a profile plus the repo's graph schema. */
@@ -117,7 +121,7 @@ function machinePg(env: NodeJS.ProcessEnv): { engine?: string; profile?: Partial
   const p = c.postgres;
   return {
     engine: 'postgres',
-    ...(p ? { profile: { host: p.host, database: p.database, port: p.port, user: p.user, sslmode: p.sslmode, sslRootCert: p.sslRootCert, registrySchema: p.registrySchema } } : {}),
+    ...(p ? { profile: { host: p.host, database: p.database, port: p.port, user: p.user, sslmode: p.sslmode, sslRootCert: p.sslRootCert, registrySchema: p.registrySchema, auth: p.auth, awsRegion: p.awsRegion } } : {}),
   };
 }
 
@@ -136,6 +140,13 @@ export function isPgSelected(env: NodeJS.ProcessEnv = process.env, configEngine?
   if (env.SPANNERCG_SPANNER_BACKEND?.trim() || env.SPANNERCG_SPANNER_INSTANCE?.trim()
     || env.SPANNERCG_SPANNER_PROJECT?.trim() || env.SPANNERCG_SPANNER_ENDPOINT?.trim()) return false;
   return machinePg(env).engine === 'postgres';
+}
+
+export function parsePgAuth(raw: string | undefined): 'password' | 'iam' | undefined {
+  const v = raw?.trim().toLowerCase();
+  if (!v) return undefined;
+  if (v === 'password' || v === 'iam') return v;
+  throw new PgConfigError(`unsupported auth '${raw}': use password or iam`);
 }
 
 function parseSslMode(raw: string | undefined): PgSslMode {
@@ -231,6 +242,12 @@ export function resolvePgProfile(
     throw new PgConfigError(`invalid PostgreSQL port '${out.profile.port}'`);
   }
   assertPgIdentifier(out.profile.registrySchema, 'registry schema');
+  const auth = parsePgAuth(env.SPANNERCG_PG_AUTH) ?? fromConfig?.auth;
+  if (auth === 'iam') {
+    if (out.profile.sslmode === 'disable') throw new PgConfigError('IAM authentication requires SSL: use sslmode require or verify-full');
+    const awsRegion = env.SPANNERCG_PG_AWS_REGION?.trim() || fromConfig?.awsRegion;
+    out = { profile: { ...out.profile, auth: 'iam', ...(awsRegion ? { awsRegion } : {}) }, password: undefined };
+  }
   return out;
 }
 
@@ -250,8 +267,8 @@ export function defaultPgSchemaId(repoId: string): string {
 /** Serialize a connection profile for a forked push worker. Never carries a password: the
  *  child inherits `SPANNERCG_PG_PASSWORD` / `PGPASSWORD` / `SPANNERCG_PG_URL` from its environment. */
 export function serializePgWorkerProfile(profile: PgConnectionProfile): string {
-  const { host, port, database, user, sslmode, sslRootCert, registrySchema } = profile;
-  return JSON.stringify({ host, port, database, user, sslmode, sslRootCert, registrySchema });
+  const { host, port, database, user, sslmode, sslRootCert, registrySchema, auth, awsRegion } = profile;
+  return JSON.stringify({ host, port, database, user, sslmode, sslRootCert, registrySchema, auth, awsRegion });
 }
 
 /** Parse and validate `SPANNERCG_PUSHW_PROFILE` in a forked PostgreSQL push worker. */
@@ -279,6 +296,8 @@ export function parsePgWorkerProfile(raw: string | undefined): PgConnectionProfi
     sslmode: parseSslMode(typeof o.sslmode === 'string' ? o.sslmode : undefined),
     ...(typeof o.sslRootCert === 'string' && o.sslRootCert ? { sslRootCert: o.sslRootCert } : {}),
     registrySchema,
+    ...(o.auth === 'iam' ? { auth: 'iam' as const } : {}),
+    ...(typeof o.awsRegion === 'string' && o.awsRegion ? { awsRegion: o.awsRegion } : {}),
   };
 }
 

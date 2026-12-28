@@ -36,6 +36,9 @@ export interface GlobalPostgresConfig {
   sslmode?: 'disable' | 'require' | 'verify-full';
   sslRootCert?: string;
   registrySchema?: string;
+  /** `iam` = RDS/Aurora IAM database authentication (no password at all). */
+  auth?: 'password' | 'iam';
+  awsRegion?: string;
 }
 
 export interface GlobalSpannerConfig {
@@ -117,6 +120,8 @@ function parsePostgresFields(c: Record<string, unknown>): Pick<GlobalSpannerConf
       ...(ssl === 'disable' || ssl === 'require' || ssl === 'verify-full' ? { sslmode: ssl } : {}),
       ...(str('sslRootCert') ? { sslRootCert: str('sslRootCert') } : {}),
       ...(str('registrySchema') ? { registrySchema: str('registrySchema') } : {}),
+      ...(str('auth') === 'iam' ? { auth: 'iam' as const } : {}),
+      ...(str('awsRegion') ? { awsRegion: str('awsRegion') } : {}),
     },
   };
 }
@@ -212,6 +217,8 @@ export function writePostgresProfile(pg: GlobalPostgresConfig, env: NodeJS.Proce
     ...(pg.sslmode ? { sslmode: pg.sslmode } : {}),
     ...(pg.sslRootCert ? { sslRootCert: pg.sslRootCert } : {}),
     ...(pg.registrySchema ? { registrySchema: pg.registrySchema } : {}),
+    ...(pg.auth === 'iam' ? { auth: 'iam' as const } : {}),
+    ...(pg.auth === 'iam' && pg.awsRegion ? { awsRegion: pg.awsRegion } : {}),
   };
   return writeGlobalConfig({ engine: 'postgres', postgres: clean }, env);
 }

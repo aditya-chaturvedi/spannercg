@@ -1220,14 +1220,14 @@ export class PostgresStore implements GraphStore {
   /** Atomic multi-key upsert, optionally guarded by a predicate over another key read FOR SHARE
    *  (so a concurrent `casMetadata` on that key waits for this transaction). */
   async stampMetadataAtomic(
-    entries: Record<string, string>, guard?: { key: string; expect: (current: string | null) => boolean }
+    entries: Record<string, string>, guard?: { key: string; expect: (current: string | null) => boolean | Promise<boolean> }
   ): Promise<boolean> {
     return this.tx(async (c) => {
       if (guard) {
         const cur = await c.query<{ value: string }>(
           `SELECT value FROM ${this.T.project_metadata} WHERE key = $1 FOR SHARE`, [guard.key]
         );
-        if (!guard.expect(cur.rows[0]?.value ?? null)) throw new PgTxnAbort(false);
+        if (!(await guard.expect(cur.rows[0]?.value ?? null))) throw new PgTxnAbort(false);
       }
       const keys = Object.keys(entries).sort();
       if (keys.length > 0) {

@@ -51,13 +51,26 @@ Writing PostgreSQL coordinates clears any Spanner settings from the machine conf
 | `SPANNERCG_PG_URL` | `postgres://user:pass@host:port/db?sslmode=…` |
 | `SPANNERCG_PG_HOST`, `_PORT`, `_DATABASE`, `_USER`, `_SSLMODE`, `_SSL_CA` | The same, one by one. `sslmode` is `disable`, `require` (default) or `verify-full` |
 | `SPANNERCG_PG_PASSWORD` or `PGPASSWORD` | Password. Wins over one embedded in a URL |
+| `SPANNERCG_PG_AUTH`, `SPANNERCG_PG_AWS_REGION` | `iam` for RDS/Aurora IAM authentication; the signing region |
 | `SPANNERCG_PG_REGISTRY_SCHEMA` | Registry schema, default `codegraph_registry` |
 
 Environment values override the machine config.
 
 ## Credentials
 
-The machine config holds coordinates only: host, port, database, user, SSL mode and the registry schema. **It never holds a password.** The password comes from `SPANNERCG_PG_PASSWORD` or `PGPASSWORD` each time. A password typed into `--pg-url` is used for that one command and is neither saved nor printed. Passwords are scrubbed from errors and logs. IAM database authentication (RDS token auth) is not supported yet.
+The machine config holds coordinates only: host, port, database, user, SSL mode and the registry schema. **It never holds a password.** The password comes from `SPANNERCG_PG_PASSWORD` or `PGPASSWORD` each time. A password typed into `--pg-url` is used for that one command and is neither saved nor printed. Passwords are scrubbed from errors and logs.
+
+### IAM database authentication (RDS and Aurora)
+
+Instead of a password, SpannerCG can sign in with a short-lived IAM token minted from your AWS credentials for every connection:
+
+```bash
+npm install -g @aws-sdk/rds-signer          # optional package, needed only for IAM
+spannercg connect --backend postgres --pg-host mydb.abc123.us-east-1.rds.amazonaws.com \
+  --pg-database codegraph --pg-user alice --pg-auth iam      # region is read from the host name, or pass --pg-aws-region
+```
+
+Or set `SPANNERCG_PG_AUTH=iam` (and `SPANNERCG_PG_AWS_REGION` if the host name does not carry it). Credentials come from the normal AWS chain (`AWS_PROFILE`, environment, SSO, instance role). The database user must be created `WITH LOGIN` and granted `rds_iam`, and the IAM principal needs `rds-db:connect` for it. SSL is required (`sslmode` may not be `disable`). Tokens last 15 minutes; SpannerCG refreshes them every 10, and long indexing runs and push workers keep working. Nothing about IAM is saved except `auth: iam` and the region. IAM has been tested here with a fake signer against a local server; it has not been run against a real RDS or Aurora endpoint yet.
 
 ## Roles and grants
 
@@ -86,7 +99,11 @@ Without roles the tool still works: one login that can create schemas can do eve
 | "Could not reach" | Check the network or VPN, host, port and sslmode (managed services usually need SSL) |
 | "may not create roles" | Run `--create-roles` with an administrator login |
 
+## Status and removing a repo
+
+`spannercg status` (text, `--json`, `--repo <name>`) and the live dashboard (`status --dashboard`) work on PostgreSQL from any directory, and `spannercg drop-repo <repoId>` deletes a repo's graph schema and registry rows (it asks you to type the repo id unless you pass `--yes`).
+
 ## Not available on PostgreSQL yet
 
-- `spannercg drop-repo` and the instance-wide `status` portal (`status` inside a repo works). To drop a repo, `DROP SCHEMA <graph schema> CASCADE` and delete its registry row.
-- IAM authentication, and a managed AWS deployment (Terraform).
+- A managed AWS deployment (Terraform), and a PgBouncer-free guarantee for IAM behind RDS Proxy (RDS Proxy has its own IAM mode; use it directly).
+- Agent messages that explain missing source text still say "Spanner" in a few places.
