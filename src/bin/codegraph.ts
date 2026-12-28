@@ -656,6 +656,9 @@ async function shouldDefaultNoLocalState(projectPath: string): Promise<boolean> 
   try {
     if (isInitialized(projectPath)) return false;
     const { envSpannerBackendConfig } = await import('../db/spanner-config');
+    const { isPgSelected, resolvePgProfile } = await import('../db/pg-config');
+    // PostgreSQL pin: a selected engine with coordinates and an explicit graph schema.
+    if (isPgSelected() && process.env.SPANNERCG_PG_SCHEMA?.trim() && resolvePgProfile() !== null) return true;
     return envSpannerBackendConfig() !== null;
   } catch {
     return false;
@@ -716,14 +719,28 @@ async function pushToSpannerIfConfigured(
     // (wedged backend) likewise deserves the plain-language story.
     const { authErrorHint } = await import('../db/spanner-preflight');
     const authHint = authErrorHint(err);
+    const { isPostgresBackendConfig } = await import('../db/pg-config');
+    let pgHint: string | null = null;
+    if (!authHint && opts?.projectPath) {
+      try {
+        const { resolveWriterTargetSync } = await import('../db/attach-resolver');
+        const t = resolveWriterTargetSync(opts.projectPath);
+        if (t && isPostgresBackendConfig(t.cfg)) {
+          const { pgConnectionHint } = await import('../db/pg-preflight');
+          pgHint = pgConnectionHint(err, t.cfg.conn);
+        }
+      } catch { /* fall back to the raw message */ }
+    }
     if (authHint) {
       msg = authHint;
+    } else if (pgHint) {
+      msg = pgHint;
     } else if (code === 4 && opts?.projectPath) {
       try {
         const { classifySpannerError } = await import('../db/spanner-preflight');
         const { resolveWriterTargetSync } = await import('../db/attach-resolver');
         const target = resolveWriterTargetSync(opts.projectPath);
-        if (target) msg = classifySpannerError(err, target.cfg);
+        if (target && !isPostgresBackendConfig(target.cfg)) msg = classifySpannerError(err, target.cfg);
       } catch { /* fall back to the raw message */ }
     }
     const { isScipGuardError } = await import('../db/scip-guard');
@@ -1292,25 +1309,32 @@ async function indexPreflight(
   const clack = await importESM('@clack/prompts');
   const { envSpannerBackendConfig, defaultSpannerDatabaseId, writeRepoId, readCommittedStoreSource, writeStoreSource } = await import('../db/spanner-config');
   const { resolveRegistryCoords, resolveRegistryTarget, readCommittedRepoId, gitOriginSlug } = await import('../db/attach-resolver');
-  const { formatSpannerBackendLabel, fromConnectionProfile, toConnectionProfile } = await import('../db/connection-profile');
+  const { formatSpannerBackendLabel } = await import('../db/connection-profile');
   const { loadExcludePatterns } = await import('../project-config');
 
   // ── Bind: coordinates live OFF-repo (env pin, else the machine config from
   // `spannercg setup`); the repo commits ONLY its identity. A repo with no
   // repoId yet gets one here (interactive confirm) — the sole thing the bind
   // step ever writes to spannercg.json.
-  const envPin = envSpannerBackendConfig();
-  const coords = envPin ? null : resolveRegistryCoords();
+  const { isPgSelected, resolvePgProfile, formatPgLabel, defaultPgSchemaId } = await import('../db/pg-config');
+  let pg: ReturnType<typeof resolvePgProfile> = null;
+  if (isPgSelected()) { try { pg = resolvePgProfile(); } catch (e) { warn(e instanceof Error ? e.message : String(e)); } }
+  const envPin = pg ? null : envSpannerBackendConfig();
+  const coords = envPin || pg ? null : resolveRegistryCoords();
+  const pgSchemaPin = pg ? process.env.SPANNERCG_PG_SCHEMA?.trim() : undefined;
   let repoId = process.env.SPANNERCG_REGISTRY_REPO_ID ?? readCommittedRepoId(projectPath);
+  const backendLabel = (): string => pg ? `postgres @ ${formatPgLabel(pg.profile)}` : formatSpannerBackendLabel(coords!);
   if (envPin) {
     info(`Backend: ${formatSpannerBackendLabel(envPin)} · database ${envPin.database}   (from environment)`);
-  } else if (coords) {
+  } else if (pgSchemaPin) {
+    info(`Backend: ${backendLabel()} · schema ${pgSchemaPin}   (from environment)`);
+  } else if (coords || pg) {
     if (!repoId && opts.interactive) {
       const fallbackId = path.basename(path.resolve(projectPath)).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
       const suggested = gitOriginSlug(projectPath) ?? fallbackId;
-      clack.log.info(`Backend: ${formatSpannerBackendLabel(coords)}${coords.gcpProjectId && coords.backend !== 'omni' ? ` · project ${coords.gcpProjectId}` : ''}   (machine config from setup)`);
+      clack.log.info(`Backend: ${backendLabel()}${coords && coords.gcpProjectId && coords.backend !== 'omni' ? ` · project ${coords.gcpProjectId}` : ''}   (${pg ? 'from environment' : 'machine config from setup'})`);
       const ok = await clack.confirm({
-        message: `Publish this repo's codebase knowledge as "${suggested}" (database ${defaultSpannerDatabaseId(suggested)})?`,
+        message: `Publish this repo's codebase knowledge as "${suggested}" (${pg ? `schema ${defaultPgSchemaId(suggested)}` : `database ${defaultSpannerDatabaseId(suggested)}`})?`,
         initialValue: true,
       });
       if (clack.isCancel(ok)) return 'stopped';
@@ -1322,7 +1346,7 @@ async function indexPreflight(
         clack.log.info('Not bound — indexing locally only (bind later by re-running `spannercg index`).');
       }
     } else if (repoId) {
-      info(`Backend: ${formatSpannerBackendLabel(coords)} · repo "${repoId}"   (machine config from setup)`);
+      info(`Backend: ${backendLabel()} · repo "${repoId}"   (${pg ? 'from environment' : 'machine config from setup'})`);
     } else {
       info('Repo not bound — building local knowledge only (re-run `spannercg index` in a terminal to bind it, or set SPANNERCG_REGISTRY_REPO_ID).');
     }
@@ -1340,8 +1364,8 @@ async function indexPreflight(
   // ── The gate: registry state decides fresh / resume / refuse. ──
   if (regCfg?.repoId) {
     try {
-      const { RegistryStore } = await import('../registry/registry-store');
-      const reg = RegistryStore.open({ ...fromConnectionProfile(toConnectionProfile(regCfg)), database: regCfg.database });
+      const { openRegistryReader } = await import('../storage/factory');
+      const reg = await openRegistryReader(regCfg);
       try {
         const jobs = await reg.listRecentJobs(regCfg.repoId, 1);
         const latest = jobs[0];
@@ -1668,11 +1692,14 @@ program
         }
         activateEphemeralScratch(projectPath);
         const cfg = target.cfg;
-        const { SpannerStore } = await import('../db/spanner-store');
+        const { openGraphStore, graphNameOf } = await import('../storage/factory');
         const { hydrateScratchFromRemote } = await import('../db/spanner-hydrate');
         const eCg = await CodeGraph.init(projectPath, { index: false });
+        const graphName = graphNameOf(cfg);
+        const { isPostgresBackendConfig: isPgCfg } = await import('../db/pg-config');
+        const engineName = isPgCfg(cfg) ? 'PostgreSQL' : 'Spanner';
         try {
-          const store = SpannerStore.open(cfg);
+          const store = openGraphStore(cfg);
           const { assertScipRunPolicy, isScipGuardError } = await import('../db/scip-guard');
           try {
             await assertScipRunPolicy(store, {
@@ -1697,7 +1724,7 @@ program
             if (isNotFound(err)) {
               // Task #36 (1): a missing database must be a deliberate,
               // actionable refusal — sync never auto-creates.
-              error(`Spanner database '${cfg.database}' does not exist — run "spannercg index" first (sync never creates the database).`);
+              error(`${engineName} ${isPgCfg(cfg) ? 'graph schema' : 'database'} '${graphName}' does not exist — run "spannercg index" first (sync never creates the database).`);
               process.exit(1);
             }
             throw err;
@@ -1706,10 +1733,10 @@ program
             // Task #36 (2): an empty remote degrades to a full index by
             // construction — say so, because it can also mean a mis-pointed
             // database name.
-            warn(`Remote database '${cfg.database}' is empty — this sync will behave as a FULL index/push. If that is unexpected, check the repo's registry entry (spannercg repos).`);
+            warn(`Remote ${isPgCfg(cfg) ? 'graph schema' : 'database'} '${graphName}' is empty — this sync will behave as a FULL index/push. If that is unexpected, check the repo's registry entry (spannercg repos).`);
           }
           if (!options.quiet) {
-            info(`Hydrated from Spanner: ${h.inventory} files inventoried, ${h.changed.length} changed, ${h.removed.length} removed — ${h.pulledNodes} nodes, ${h.pulledEdges} edges, ${h.pulledRefs} retry rows pulled`);
+            info(`Hydrated from ${engineName}: ${h.inventory} files inventoried, ${h.changed.length} changed, ${h.removed.length} removed — ${h.pulledNodes} nodes, ${h.pulledEdges} edges, ${h.pulledRefs} retry rows pulled`);
           }
           await eCg.sync({ scipIndexPath });
           // Re-binding may have dirtied UNCHANGED files whose scratch rows

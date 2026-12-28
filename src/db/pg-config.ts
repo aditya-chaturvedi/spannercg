@@ -43,9 +43,24 @@ export interface PostgresBackendConfig {
   schema: string;
 }
 
+/** Registry coordinates plus repo identity for the PostgreSQL write path (the analogue of
+ *  `RegistryBackendConfig`). The password rides separately, never inside a serialized profile. */
+export interface PgRegistryBackendConfig {
+  engine: 'postgres';
+  conn: PgConnectionProfile;
+  password?: string;
+  repoId: string;
+}
+
+export function isPgRegistryTarget(cfg: unknown): cfg is PgRegistryBackendConfig {
+  return typeof cfg === 'object' && cfg !== null
+    && (cfg as { engine?: unknown }).engine === 'postgres' && typeof (cfg as { repoId?: unknown }).repoId === 'string';
+}
+
 /** Discriminates a PostgreSQL graph config from a Spanner one (Spanner configs carry no `engine`). */
 export function isPostgresBackendConfig(cfg: unknown): cfg is PostgresBackendConfig {
-  return typeof cfg === 'object' && cfg !== null && (cfg as { engine?: unknown }).engine === 'postgres';
+  return typeof cfg === 'object' && cfg !== null
+    && (cfg as { engine?: unknown }).engine === 'postgres' && typeof (cfg as { schema?: unknown }).schema === 'string';
 }
 
 export const PG_DEFAULT_PORT = 5432;
@@ -78,8 +93,14 @@ export function quotePgIdent(s: string): string {
 }
 
 /** The password from the environment (never from config.json). */
+/** The password from the environment: the explicit variables win, then the one embedded in
+ *  `SPANNERCG_PG_URL` (the same precedence `resolvePgProfile` uses), so every opener agrees. */
 export function pgPasswordFromEnv(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  return env.SPANNERCG_PG_PASSWORD ?? env.PGPASSWORD;
+  const explicit = env.SPANNERCG_PG_PASSWORD ?? env.PGPASSWORD;
+  if (explicit !== undefined) return explicit;
+  const url = env.SPANNERCG_PG_URL?.trim();
+  if (!url) return undefined;
+  try { return parsePgUrl(url).password; } catch { return undefined; }
 }
 
 /** Is the process environment asking for the PostgreSQL engine? */
@@ -196,4 +217,46 @@ export function defaultPgSchemaId(repoId: string): string {
   const slug = repoId.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'repo';
   const hash = createHash('sha256').update(repoId).digest('hex').slice(0, 8);
   return `cg_${slug}`.slice(0, 63 - 9) + `_${hash}`;
+}
+
+/** Serialize a connection profile for a forked push worker. Never carries a password: the
+ *  child inherits `SPANNERCG_PG_PASSWORD` / `PGPASSWORD` / `SPANNERCG_PG_URL` from its environment. */
+export function serializePgWorkerProfile(profile: PgConnectionProfile): string {
+  const { host, port, database, user, sslmode, sslRootCert, registrySchema } = profile;
+  return JSON.stringify({ host, port, database, user, sslmode, sslRootCert, registrySchema });
+}
+
+/** Parse and validate `SPANNERCG_PUSHW_PROFILE` in a forked PostgreSQL push worker. */
+export function parsePgWorkerProfile(raw: string | undefined): PgConnectionProfile {
+  if (!raw || !raw.trim()) throw new PgConfigError('Missing SPANNERCG_PUSHW_PROFILE in push worker environment.');
+  let o: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('expected a JSON object');
+    o = parsed as Record<string, unknown>;
+  } catch (err) {
+    throw new PgConfigError(`Malformed SPANNERCG_PUSHW_PROFILE: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const str = (k: string): string => {
+    const v = o[k];
+    if (typeof v !== 'string' || !v) throw new PgConfigError(`Invalid ${k} in SPANNERCG_PUSHW_PROFILE`);
+    return v;
+  };
+  const port = Number(o.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new PgConfigError('Invalid port in SPANNERCG_PUSHW_PROFILE');
+  const registrySchema = typeof o.registrySchema === 'string' && o.registrySchema ? o.registrySchema : PG_DEFAULT_REGISTRY_SCHEMA;
+  assertPgIdentifier(registrySchema, 'registry schema');
+  return {
+    host: str('host'), port, database: str('database'), user: str('user'),
+    sslmode: parseSslMode(typeof o.sslmode === 'string' ? o.sslmode : undefined),
+    ...(typeof o.sslRootCert === 'string' && o.sslRootCert ? { sslRootCert: o.sslRootCert } : {}),
+    registrySchema,
+  };
+}
+
+/** Connections each push worker may open: the budget (default 32, below a stock server's
+ *  max_connections of 100) split across the workers plus the parent, at least 1 each. */
+export function pgPoolMaxPerWorker(workers: number, budget = Number(process.env.SPANNERCG_PG_PUSH_CONN_BUDGET ?? 32)): number {
+  const b = Number.isFinite(budget) && budget > 0 ? Math.floor(budget) : 32;
+  return Math.max(1, Math.floor(b / (Math.max(1, workers) + 1)));
 }

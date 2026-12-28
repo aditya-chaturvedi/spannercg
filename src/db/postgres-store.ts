@@ -912,14 +912,17 @@ export class PostgresStore implements GraphStore {
   }
 
   async dumpGraphForVerification(): Promise<{ nodes: string[]; edges: string[] }> {
+    // Byte-order collation and NULLS FIRST reproduce SQLite's BINARY ordering, so dumps compare 1:1.
     const nodeRows = await this.q<{ kind: string; name: string; file_path: string; start_line: number; end_line: number }>(
-      `SELECT kind, name, file_path, start_line, end_line FROM ${this.T.nodes} ORDER BY file_path, start_line, kind, name`
+      `SELECT kind, name, file_path, start_line, end_line FROM ${this.T.nodes}
+        ORDER BY file_path COLLATE "C", start_line, kind COLLATE "C", name COLLATE "C"`
     );
     const edgeRows = await this.q<{ src: string; tgt: string; kind: string; line: number | null; prov: string }>(
-      `SELECT s.file_path || ':' || s.name AS src, t.file_path || ':' || t.name AS tgt,
-              e.kind AS kind, e.line AS line, COALESCE(e.provenance, '') AS prov
-       FROM ${this.T.edges} e JOIN ${this.T.nodes} s ON s.id = e.source JOIN ${this.T.nodes} t ON t.id = e.target
-       ORDER BY src COLLATE "C", tgt COLLATE "C", kind, line`
+      `SELECT src, tgt, kind, line, prov FROM (
+         SELECT s.file_path || ':' || s.name AS src, t.file_path || ':' || t.name AS tgt,
+                e.kind AS kind, e.line AS line, COALESCE(e.provenance, '') AS prov
+           FROM ${this.T.edges} e JOIN ${this.T.nodes} s ON s.id = e.source JOIN ${this.T.nodes} t ON t.id = e.target
+       ) x ORDER BY src COLLATE "C", tgt COLLATE "C", kind COLLATE "C", line NULLS FIRST`
     );
     return { nodes: nodeRows.map((r) => JSON.stringify(r)), edges: edgeRows.map((r) => JSON.stringify(r)) };
   }

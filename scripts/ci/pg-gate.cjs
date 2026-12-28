@@ -37,10 +37,9 @@ const all = fs
   .readdirSync(path.join(process.cwd(), '__tests__'))
   .filter((f) => f.endsWith('-pg.test.ts'))
   .sort();
-const expectedFiles =
-  mode === 'chaos'
-    ? all.filter((f) => f === 'registry-chaos-pg.test.ts')
-    : all.filter((f) => f !== 'registry-chaos-pg.test.ts');
+// Chaos suites (slow, seeded) run in their own job step; every other *-pg suite is deterministic.
+const isChaos = (f) => /chaos/.test(f);
+const expectedFiles = mode === 'chaos' ? all.filter(isChaos) : all.filter((f) => !isChaos(f));
 
 if (expectedFiles.length < 1) {
   throw new Error(`No expected *-pg.test.ts files found for mode '${mode}'`);

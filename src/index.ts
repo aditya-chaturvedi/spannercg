@@ -39,12 +39,12 @@ import { GraphStore } from './db/driver';
 import { SqliteStore } from './db/sqlite-store';
 import type { RemoteGraphStore } from './storage/remote-graph';
 import { formatSpannerBackendLabel } from './db/connection-profile';
-import { isPostgresBackendConfig, formatPgLabel } from './db/pg-config';
+import { isPostgresBackendConfig, isPgSelected, formatPgLabel } from './db/pg-config';
 import type { RemoteBackendConfig } from './storage/remote-graph';
 import { SpannerBackendError } from './errors';
 import { resolveAttachBackend, resolveWriterTarget, resolveWriterTargetSync, resolveRegistryTarget, AttachResolutionError } from './db/attach-resolver';
 import { pushGraphToSpanner, PushResult } from './db/spanner-push';
-import { openGraphStore, openOrCreateGraphStore } from './storage/factory';
+import { openGraphStore, openOrCreateGraphStore, openOrCreateRegistry, graphNameOf } from './storage/factory';
 import { assertScipRunPolicy, ScipGuardError, isScipGuardError } from './db/scip-guard';
 import { tlog } from './ui/timing-log';
 import { BatchingStore } from './db/batching-store';
@@ -2336,6 +2336,11 @@ export class CodeGraph {
     }
     const target = await resolveWriterTarget(this.projectRoot);
     if (!target) {
+      if (isPgSelected()) {
+        throw new Error(
+          'No PostgreSQL backend configured — set SPANNERCG_PG_URL (or SPANNERCG_PG_HOST + SPANNERCG_PG_DATABASE) and either SPANNERCG_PG_SCHEMA or a committed repoId (spannercg.json).'
+        );
+      }
       throw new Error(
         'No Spanner backend configured — run `spannercg setup` on this machine (or set SPANNERCG_SPANNER_INSTANCE + SPANNERCG_SPANNER_DATABASE, or SPANNERCG_SPANNER_BACKEND=omni), and bind the repo with `spannercg index`.'
       );
@@ -2376,22 +2381,20 @@ export class CodeGraph {
     // fused authorship — this process is master AND worker). The claim
     // wraps every remote write; local stages ran unclaimed because they
     // have zero remote residue by design.
-    const { RegistryStore } = await import('./registry/registry-store');
     const { pushRegistry } = await import('./registry/registry-push');
-    const { JobLedger, HeartbeatRunner, newJobId } = await import('./registry/job-ledger');
+    const { HeartbeatRunner, newJobId } = await import('./registry/job-ledger');
     const { gitHead, pushFileSlabs, localSlabContext, computePushDiff } = await import('./db/spanner-push');
     const { testSeam } = await import('./registry/test-seams');
 
     const tRegOpen = Date.now();
-    const regStore = await RegistryStore.openOrCreate(regCfg);
+    const { store: regStore, ledger } = await openOrCreateRegistry(regCfg);
     tlog(`[push-timing] registry store open: ${Date.now() - tRegOpen}ms`);
-    const ledger = new JobLedger(regStore);
     let hb: InstanceType<typeof HeartbeatRunner> | null = null;
     let handle: import('./registry/job-ledger').JobHandle | null = null;
     let stage = 'CLAIM';
     try {
       const tEnsure = Date.now();
-      await regStore.ensureRepo(regCfg.repoId, { graphDatabase: cfg.database });
+      await regStore.ensureRepo(regCfg.repoId, { graphDatabase: graphNameOf(cfg) });
       tlog(`[push-timing] ensure repo: ${Date.now() - tEnsure}ms`);
       const tAncestry = Date.now();
       const targetSha = gitHead(this.projectRoot);
@@ -2562,7 +2565,7 @@ export class CodeGraph {
       if (!(await ledger.transition(handle, 'PUSH_GRAPH', 'PUSH_REGISTRY'))) throw new Error('fenced before PUSH_REGISTRY');
       result.registry = await pushRegistry({
         raw, queries: this.queries, store: regStore,
-        repoId: regCfg.repoId, graphDatabase: cfg.database,
+        repoId: regCfg.repoId, graphDatabase: graphNameOf(cfg),
         beforeRequest: registryGuard,
         receiptsPromise,
       });

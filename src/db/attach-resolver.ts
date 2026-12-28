@@ -41,8 +41,8 @@ import {
 import { envSpannerBackendConfig, envRegistryBackendConfig, defaultSpannerDatabaseId, type SpannerBackendConfig, type RegistryBackendConfig } from './spanner-config';
 import type { RegistryConfig, RegistryRepoRow } from '../registry/registry-store';
 import {
-  formatPgLabel, isPgSelected, PgConfigError, resolvePgProfile,
-  type PgConnectionProfile, type PostgresBackendConfig,
+  defaultPgSchemaId, formatPgLabel, isPgSelected, isPostgresBackendConfig, PgConfigError, resolvePgProfile,
+  type PgConnectionProfile, type PgRegistryBackendConfig, type PostgresBackendConfig,
 } from './pg-config';
 import type { RemoteBackendConfig } from '../storage/remote-graph';
 
@@ -419,7 +419,7 @@ async function resolvePgAttach(projectRoot: string, env: NodeJS.ProcessEnv, list
 
 export interface WriterTarget {
   /** Coordinates of the graph database this writer publishes to. */
-  cfg: SpannerBackendConfig;
+  cfg: RemoteBackendConfig;
   /** The repo's registry identity — env `SPANNERCG_REGISTRY_REPO_ID`, else
    *  the committed `repoId`. Null only under an env pin with no identity
    *  anywhere (single-database mode: no registry stage). Deliberately NOT
@@ -427,6 +427,18 @@ export interface WriterTarget {
    *  step writes the repoId), while reads may guess by origin. */
   repoId: string | null;
   source: 'env' | 'machine';
+}
+
+/** PostgreSQL writer target: an explicit schema pin (`SPANNERCG_PG_SCHEMA`), else the repo's derived
+ *  default schema (`cg_<repoId>`; resolveWriterTarget upgrades it to the registry's recorded name). */
+function resolvePgWriterTargetSync(repoId: string | null, env: NodeJS.ProcessEnv): WriterTarget | null {
+  let resolved: ReturnType<typeof resolvePgProfile>;
+  try { resolved = resolvePgProfile(env); } catch { return null; }
+  if (!resolved) return null;
+  const pinned = env.SPANNERCG_PG_SCHEMA?.trim();
+  if (pinned) return { cfg: { engine: 'postgres', conn: resolved.profile, schema: pinned }, repoId, source: 'env' };
+  if (!repoId) return null;
+  return { cfg: { engine: 'postgres', conn: resolved.profile, schema: defaultPgSchemaId(repoId) }, repoId, source: 'machine' };
 }
 
 /**
@@ -437,6 +449,7 @@ export interface WriterTarget {
  */
 export function resolveWriterTargetSync(projectRoot: string, env: NodeJS.ProcessEnv = process.env): WriterTarget | null {
   const repoId = env.SPANNERCG_REGISTRY_REPO_ID ?? readCommittedRepoId(projectRoot);
+  if (isPgSelected(env)) return resolvePgWriterTargetSync(repoId, env);
   const pin = envSpannerBackendConfig(env);
   if (pin) return { cfg: pin, repoId, source: 'env' };
   const coords = resolveRegistryCoords(env);
@@ -460,17 +473,26 @@ export function resolveWriterTargetSync(projectRoot: string, env: NodeJS.Process
  */
 export async function resolveWriterTarget(
   projectRoot: string,
-  deps: { env?: NodeJS.ProcessEnv; listRepos?: RegistryLister } = {},
+  deps: { env?: NodeJS.ProcessEnv; listRepos?: RegistryLister; listPgRepos?: PgRegistryLister } = {},
 ): Promise<WriterTarget | null> {
   const env = deps.env ?? process.env;
   const sync = resolveWriterTargetSync(projectRoot, env);
   if (!sync || sync.source === 'env') return sync;
+  if (isPostgresBackendConfig(sync.cfg)) {
+    try {
+      const pw = resolvePgProfile(env)?.password;
+      const rows = await withTimeout((deps.listPgRepos ?? defaultListPgRepos)(sync.cfg.conn, pw), REGISTRY_LOOKUP_TIMEOUT_MS);
+      const hit = rows.find((r) => r.repo_id === sync.repoId);
+      if (hit) return { ...sync, cfg: { ...sync.cfg, schema: hit.graph_database } };
+    } catch { /* unreachable or no registry yet — keep the derived default */ }
+    return sync;
+  }
   const coords = resolveRegistryCoords(env);
   if (coords) {
     try {
       const rows = await withTimeout((deps.listRepos ?? defaultListRepos)(coords), REGISTRY_LOOKUP_TIMEOUT_MS);
       const hit = rows.find((r) => r.repo_id === sync.repoId);
-      if (hit) return { ...sync, cfg: { ...sync.cfg, database: hit.graph_database } };
+      if (hit) return { ...sync, cfg: { ...(sync.cfg as SpannerBackendConfig), database: hit.graph_database } };
     } catch { /* unreachable — keep the derived default */ }
   }
   return sync;
@@ -482,7 +504,14 @@ export async function resolveWriterTarget(
  * coordinates + the repo identity. Null when either half is missing — the push
  * then runs its plain single-database branch with no registry stage.
  */
-export function resolveRegistryTarget(projectRoot: string, env: NodeJS.ProcessEnv = process.env): RegistryBackendConfig | null {
+export function resolveRegistryTarget(projectRoot: string, env: NodeJS.ProcessEnv = process.env): RegistryBackendConfig | PgRegistryBackendConfig | null {
+  if (isPgSelected(env)) {
+    const repoId = env.SPANNERCG_REGISTRY_REPO_ID?.trim() || readCommittedRepoId(projectRoot);
+    let resolved: ReturnType<typeof resolvePgProfile>;
+    try { resolved = resolvePgProfile(env); } catch { return null; }
+    if (!resolved || !repoId) return null;
+    return { engine: 'postgres', conn: resolved.profile, ...(resolved.password !== undefined ? { password: resolved.password } : {}), repoId };
+  }
   const pin = envRegistryBackendConfig(env);
   if (pin) return pin;
   const coords = resolveRegistryCoords(env);
