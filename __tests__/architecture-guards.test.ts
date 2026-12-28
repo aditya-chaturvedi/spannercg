@@ -74,6 +74,39 @@ describe('architecture guards (§5.2.4)', () => {
     expect(violations).toEqual([]);
   });
 
+  it('only src/db/postgres-client.ts imports pg or pg-copy-streams', () => {
+    const violations: string[] = [];
+    for (const file of srcFiles) {
+      const r = rel(file);
+      if (r === 'src/db/postgres-client.ts') continue;
+      const content = fs.readFileSync(file, 'utf-8');
+      if (/from\s+['"](?:pg|pg-copy-streams)['"]/.test(content) ||
+          /require\s*\(\s*['"](?:pg|pg-copy-streams)['"]\s*\)/.test(content)) {
+        violations.push(r);
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it('PostgreSQL files obey PgBouncer transaction-pooling rules (no session SET, named statements, or session advisory locks)', () => {
+    const pgFiles = srcFiles.filter((f) => /^src\/(?:db\/(?:postgres-|pg-)|registry\/postgres-)[^/]*\.ts$/.test(rel(f)));
+    expect(pgFiles.length).toBeGreaterThan(0);
+    const violations: string[] = [];
+    for (const file of pgFiles) {
+      const r = rel(file);
+      const content = fs.readFileSync(file, 'utf-8');
+      if (/\bSET\s+(?!LOCAL\b)(?:SESSION|search_path|statement_timeout|role|application_name|TIME\s+ZONE)/i.test(content)) {
+        violations.push(`${r}: session-level SET`);
+      }
+      if (/\bset_config\s*\(/i.test(content)) violations.push(`${r}: set_config()`);
+      if (/\bpg_(?:try_)?advisory_lock\s*\(/i.test(content)) violations.push(`${r}: session advisory lock`);
+      if (/\bLISTEN\s/.test(content)) violations.push(`${r}: LISTEN`);
+      if (/\bPREPARE\s+\w+/i.test(content)) violations.push(`${r}: PREPARE`);
+      if (/\bname\s*:\s*['"`]/.test(content)) violations.push(`${r}: named statement`);
+    }
+    expect(violations).toEqual([]);
+  });
+
   it('no .endpoint property reads exist in src/ outside connection-profile, spanner-client, setup, and portal display layers', () => {
     const allowed = new Set([
       'src/db/connection-profile.ts',

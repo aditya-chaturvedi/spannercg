@@ -1,0 +1,189 @@
+/**
+ * Copyright 2026 Google LLC
+ *
+ * Use of this source code is governed by an MIT-style
+ * license that can be found in the LICENSE file or at
+ * https://opensource.org/licenses/MIT.
+ */
+
+
+/**
+ * PostgreSQL connection coordinates and engine selection.
+ *
+ * Coordinates only — a password is NEVER part of a profile that can be
+ * serialized (config.json, worker env payloads, labels, logs). It is read at
+ * connect time from PGPASSWORD / SPANNERCG_PG_PASSWORD, or from the URL's
+ * userinfo for a one-off env-supplied URL, and is stripped by `redactPgUrl`.
+ *
+ * Backend selection is additive: nothing here changes how a Spanner-only
+ * environment resolves.
+ */
+
+import { createHash } from 'crypto';
+
+export type PgSslMode = 'disable' | 'require' | 'verify-full';
+
+export interface PgConnectionProfile {
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  sslmode: PgSslMode;
+  /** Path to a CA bundle (PEM) for verify-full / require. */
+  sslRootCert?: string;
+  /** Schema that holds the registry tables. */
+  registrySchema: string;
+}
+
+/** Graph backend config for PostgreSQL: a profile plus the repo's graph schema. */
+export interface PostgresBackendConfig {
+  engine: 'postgres';
+  conn: PgConnectionProfile;
+  /** The repo's graph schema (stored in `repos.graph_database`). */
+  schema: string;
+}
+
+export const PG_DEFAULT_PORT = 5432;
+export const PG_DEFAULT_REGISTRY_SCHEMA = 'codegraph_registry';
+
+export class PgConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PgConfigError';
+  }
+}
+
+const IDENT_RE = /^[a-z_][a-z0-9_]{0,62}$/;
+
+/** A valid, unquoted-safe PostgreSQL identifier (lowercase, <= 63 bytes). */
+export function isValidPgIdentifier(s: string): boolean {
+  return IDENT_RE.test(s);
+}
+
+export function assertPgIdentifier(s: string, what = 'identifier'): string {
+  if (!isValidPgIdentifier(s)) {
+    throw new PgConfigError(`invalid PostgreSQL ${what} '${s}': must match ${IDENT_RE.source}`);
+  }
+  return s;
+}
+
+/** Double-quote an identifier after validating it. */
+export function quotePgIdent(s: string): string {
+  return `"${assertPgIdentifier(s)}"`;
+}
+
+/** Is the process environment asking for the PostgreSQL engine? */
+export function isPgSelected(env: NodeJS.ProcessEnv = process.env, configEngine?: string): boolean {
+  const b = env.SPANNERCG_BACKEND?.trim().toLowerCase();
+  if (b) return b === 'postgres' || b === 'postgresql' || b === 'pg';
+  if (env.SPANNERCG_PG_URL?.trim() || env.SPANNERCG_PG_HOST?.trim()) return true;
+  return configEngine === 'postgres';
+}
+
+function parseSslMode(raw: string | undefined): PgSslMode {
+  const v = (raw ?? 'require').trim().toLowerCase();
+  if (v === 'disable' || v === 'require' || v === 'verify-full') return v;
+  if (v === 'verify-ca') return 'verify-full';
+  if (v === 'prefer' || v === 'allow') return 'require';
+  throw new PgConfigError(`unsupported sslmode '${raw}': use disable, require or verify-full`);
+}
+
+/** Parse a postgres:// URL into coordinates + the optional password it carried. */
+export function parsePgUrl(url: string): { profile: PgConnectionProfile; password?: string } {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    throw new PgConfigError('invalid PostgreSQL URL (expected postgres://user@host:port/database)');
+  }
+  if (u.protocol !== 'postgres:' && u.protocol !== 'postgresql:') {
+    throw new PgConfigError(`unsupported URL scheme '${u.protocol}' (expected postgres://)`);
+  }
+  const database = decodeURIComponent(u.pathname.replace(/^\//, ''));
+  if (!u.hostname) throw new PgConfigError('PostgreSQL URL has no host');
+  if (!database) throw new PgConfigError('PostgreSQL URL has no database');
+  const q = u.searchParams;
+  return {
+    profile: {
+      host: u.hostname.replace(/^\[|\]$/g, ''),
+      port: u.port ? Number(u.port) : PG_DEFAULT_PORT,
+      database,
+      user: decodeURIComponent(u.username) || 'postgres',
+      sslmode: parseSslMode(q.get('sslmode') ?? undefined),
+      sslRootCert: q.get('sslrootcert') ?? undefined,
+      registrySchema: PG_DEFAULT_REGISTRY_SCHEMA,
+    },
+    password: u.password ? decodeURIComponent(u.password) : undefined,
+  };
+}
+
+/** The URL with any password replaced — safe for logs and error text. */
+export function redactPgUrl(url: string): string {
+  return url.replace(/(postgres(?:ql)?:\/\/[^:/@\s]*):[^@\s]*@/gi, '$1:***@');
+}
+
+/** Replace a known secret wherever it appears in text. */
+export function redactSecret(text: string, secret: string | undefined): string {
+  return secret ? text.split(secret).join('***') : text;
+}
+
+/** Human label, never containing a password. */
+export function formatPgLabel(p: PgConnectionProfile): string {
+  return `postgres ${p.user}@${p.host}:${p.port}/${p.database}`;
+}
+
+/**
+ * Resolve the profile from the environment. Returns null when no PostgreSQL
+ * coordinates are present. `fromConfig` supplies defaults from config.json's
+ * `postgres` block (coordinates only).
+ */
+export function resolvePgProfile(
+  env: NodeJS.ProcessEnv = process.env,
+  fromConfig?: Partial<PgConnectionProfile>
+): { profile: PgConnectionProfile; password?: string } | null {
+  const registrySchema = env.SPANNERCG_PG_REGISTRY_SCHEMA?.trim()
+    || fromConfig?.registrySchema || PG_DEFAULT_REGISTRY_SCHEMA;
+  const envPassword = env.SPANNERCG_PG_PASSWORD ?? env.PGPASSWORD;
+  let out: { profile: PgConnectionProfile; password?: string } | null = null;
+
+  const url = env.SPANNERCG_PG_URL?.trim();
+  if (url) {
+    const parsed = parsePgUrl(url);
+    out = { profile: { ...parsed.profile, registrySchema }, password: envPassword ?? parsed.password };
+  } else {
+    const host = env.SPANNERCG_PG_HOST?.trim() || fromConfig?.host;
+    if (!host) return null;
+    const database = env.SPANNERCG_PG_DATABASE?.trim() || fromConfig?.database;
+    if (!database) throw new PgConfigError('PostgreSQL host is set but no database (SPANNERCG_PG_DATABASE)');
+    out = {
+      profile: {
+        host,
+        port: Number(env.SPANNERCG_PG_PORT ?? fromConfig?.port ?? PG_DEFAULT_PORT),
+        database,
+        user: env.SPANNERCG_PG_USER?.trim() || fromConfig?.user || 'postgres',
+        sslmode: parseSslMode(env.SPANNERCG_PG_SSLMODE ?? fromConfig?.sslmode),
+        sslRootCert: env.SPANNERCG_PG_SSL_CA?.trim() || fromConfig?.sslRootCert,
+        registrySchema,
+      },
+      password: envPassword,
+    };
+  }
+  if (!Number.isInteger(out.profile.port) || out.profile.port < 1 || out.profile.port > 65535) {
+    throw new PgConfigError(`invalid PostgreSQL port '${out.profile.port}'`);
+  }
+  assertPgIdentifier(out.profile.registrySchema, 'registry schema');
+  return out;
+}
+
+/**
+ * Default graph schema id for a repo: `cg_` + the repo id when it is already a
+ * plain [a-z0-9_] name that fits. Anything else (other characters, upper case,
+ * or over the 63-byte identifier limit) is slugged and gets `_` + 8 hex chars of
+ * sha256(repoId), so two distinct repo ids can never silently share a schema.
+ */
+export function defaultPgSchemaId(repoId: string): string {
+  if (/^[a-z0-9_]+$/.test(repoId) && 3 + repoId.length <= 63) return `cg_${repoId}`;
+  const slug = repoId.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'repo';
+  const hash = createHash('sha256').update(repoId).digest('hex').slice(0, 8);
+  return `cg_${slug}`.slice(0, 63 - 9) + `_${hash}`;
+}

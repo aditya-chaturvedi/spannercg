@@ -103,3 +103,82 @@ jobs:
             omni-container.log
             omni-results.json
           if-no-files-found: ignore
+
+  pg-integration:
+    name: PostgreSQL Integration (pg ${{ matrix.pg }}, ${{ matrix.pooler }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ['15', '17']
+        pooler: ['direct', 'pgbouncer']
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies & build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Start PostgreSQL ${{ matrix.pg }} (${{ matrix.pooler }})
+        id: pg
+        run: |
+          url="$(bash scripts/ci/pg-start.sh "${{ matrix.pg }}" "${{ matrix.pooler }}" | tail -1)"
+          echo "::add-mask::${url}"
+          echo "url=${url}" >> "$GITHUB_OUTPUT"
+
+      - name: Run PostgreSQL integration suites sequentially
+        env:
+          SPANNERCG_PG_TEST_URL: ${{ steps.pg.outputs.url }}
+          SPANNERCG_PG_REQUIRED: '1'
+        run: |
+          npx vitest run __tests__/*-pg.test.ts \
+            --exclude __tests__/registry-chaos-pg.test.ts \
+            --fileParallelism=false \
+            --maxWorkers=1 \
+            --testTimeout=120000 \
+            --hookTimeout=120000 \
+            --reporter=default \
+            --reporter=json \
+            --outputFile=pg-results.json
+
+      - name: Verify pg-results.json top-level & per-file gates
+        run: node scripts/ci/pg-gate.cjs pg-results.json deterministic
+
+      - name: Seeded ledger chaos soak (25 seeds)
+        env:
+          SPANNERCG_PG_TEST_URL: ${{ steps.pg.outputs.url }}
+          SPANNERCG_PG_REQUIRED: '1'
+          SPANNERCG_PG_CHAOS_SEEDS: '25'
+        run: |
+          npx vitest run __tests__/registry-chaos-pg.test.ts \
+            --testTimeout=180000 \
+            --reporter=json \
+            --outputFile=pg-chaos-results.json
+          node scripts/ci/pg-gate.cjs pg-chaos-results.json chaos
+
+      - name: Collect container logs on failure
+        if: failure()
+        run: |
+          docker logs cgci-pg > pg-container.log 2>&1 || true
+          docker logs cgci-bouncer > pgbouncer-container.log 2>&1 || true
+
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg-diagnostics-${{ matrix.pg }}-${{ matrix.pooler }}
+          path: |
+            pg-container.log
+            pgbouncer-container.log
+            pg-results.json
+            pg-chaos-results.json
+          if-no-files-found: ignore
