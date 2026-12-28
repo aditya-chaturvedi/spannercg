@@ -26,6 +26,7 @@ import { randomBytes } from 'crypto';
 import { parsePgUrl, type PgConnectionProfile } from '../../src/db/pg-config';
 import { PgPool } from '../../src/db/postgres-client';
 import { PostgresRegistryStore } from '../../src/registry/postgres-registry-store';
+import { PostgresStore } from '../../src/db/postgres-store';
 
 export const PG_TEST_URL = process.env.SPANNERCG_PG_TEST_URL?.trim();
 export const PG_REQUIRED = process.env.SPANNERCG_PG_REQUIRED === '1';
@@ -70,6 +71,25 @@ export async function openTestRegistry(opts: { max?: number } = {}): Promise<{
     schema,
     cleanup: async () => {
       await store.dropDatabase().catch(() => undefined);
+      await store.close().catch(() => undefined);
+    },
+  };
+}
+
+/** A freshly bootstrapped graph schema; `cleanup` drops it. */
+export async function openTestGraph(opts: { max?: number } = {}): Promise<{
+  store: PostgresStore;
+  schema: string;
+  cleanup: () => Promise<void>;
+}> {
+  const schema = uniqueSchema('cgg');
+  const { profile, password } = pgTestTarget('unused');
+  const store = await PostgresStore.create({ engine: 'postgres', conn: profile, schema }, { password, max: opts.max });
+  return {
+    store,
+    schema,
+    cleanup: async () => {
+      await store.dropGraph().catch(() => undefined);
       await store.close().catch(() => undefined);
     },
   };

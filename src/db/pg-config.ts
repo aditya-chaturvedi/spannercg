@@ -43,6 +43,11 @@ export interface PostgresBackendConfig {
   schema: string;
 }
 
+/** Discriminates a PostgreSQL graph config from a Spanner one (Spanner configs carry no `engine`). */
+export function isPostgresBackendConfig(cfg: unknown): cfg is PostgresBackendConfig {
+  return typeof cfg === 'object' && cfg !== null && (cfg as { engine?: unknown }).engine === 'postgres';
+}
+
 export const PG_DEFAULT_PORT = 5432;
 export const PG_DEFAULT_REGISTRY_SCHEMA = 'codegraph_registry';
 
@@ -70,6 +75,11 @@ export function assertPgIdentifier(s: string, what = 'identifier'): string {
 /** Double-quote an identifier after validating it. */
 export function quotePgIdent(s: string): string {
   return `"${assertPgIdentifier(s)}"`;
+}
+
+/** The password from the environment (never from config.json). */
+export function pgPasswordFromEnv(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  return env.SPANNERCG_PG_PASSWORD ?? env.PGPASSWORD;
 }
 
 /** Is the process environment asking for the PostgreSQL engine? */

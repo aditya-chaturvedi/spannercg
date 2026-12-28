@@ -38,8 +38,9 @@ import { QueryBuilder } from './db/queries';
 import { GraphStore } from './db/driver';
 import { SqliteStore } from './db/sqlite-store';
 import type { RemoteGraphStore } from './storage/remote-graph';
-import { type SpannerBackendConfig } from './db/spanner-config';
 import { formatSpannerBackendLabel } from './db/connection-profile';
+import { isPostgresBackendConfig, formatPgLabel } from './db/pg-config';
+import type { RemoteBackendConfig } from './storage/remote-graph';
 import { SpannerBackendError } from './errors';
 import { resolveAttachBackend, resolveWriterTarget, resolveWriterTargetSync, resolveRegistryTarget, AttachResolutionError } from './db/attach-resolver';
 import { pushGraphToSpanner, PushResult } from './db/spanner-push';
@@ -541,7 +542,7 @@ export class CodeGraph {
    * ranking; it may point at a non-existent directory. Bodies come from the
    * graph's stored content (E3 part 1), so no local files are needed.
    */
-  static async openAttachedFromConfig(cfg: SpannerBackendConfig, displayRoot: string): Promise<CodeGraph> {
+  static async openAttachedFromConfig(cfg: RemoteBackendConfig, displayRoot: string): Promise<CodeGraph> {
     const resolvedRoot = path.resolve(displayRoot);
     const store = openGraphStore(cfg);
     // Connectivity + provenance probe: one metadata read tells us the
@@ -550,8 +551,11 @@ export class CodeGraph {
     if (schemaVersion === null) {
       await store.close().catch(() => undefined);
       throw new Error(
-        `Spanner database "${cfg.database}" (${formatSpannerBackendLabel(cfg)}) has no SpannerCG ` +
-          `graph yet. Index and push from a writer clone first (spannercg index).`
+        isPostgresBackendConfig(cfg)
+          ? `PostgreSQL graph schema "${cfg.schema}" (${formatPgLabel(cfg.conn)}) has no SpannerCG ` +
+            `graph yet. Index and push from a writer clone first (spannercg index).`
+          : `Spanner database "${cfg.database}" (${formatSpannerBackendLabel(cfg)}) has no SpannerCG ` +
+            `graph yet. Index and push from a writer clone first (spannercg index).`
       );
     }
     const instance = new CodeGraph(

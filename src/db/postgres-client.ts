@@ -213,6 +213,15 @@ export interface PgTxnOptions {
   readOnly?: boolean;
 }
 
+/**
+ * Throw from inside `withTxn` to ROLLBACK and make `withTxn` resolve to `value`
+ * (instead of rejecting). Used by compare-and-set paths that decide, after
+ * writing, that the write must not stand.
+ */
+export class PgTxnAbort<T> {
+  constructor(readonly value: T) {}
+}
+
 export interface PgTxnClient {
   query<R = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<PgQueryResult<R>>;
 }
@@ -317,6 +326,10 @@ export class PgPool {
       }
       return result;
     } catch (err) {
+      if (err instanceof PgTxnAbort) {
+        try { await client.query('ROLLBACK'); } catch { broken = true; }
+        return err.value as T;
+      }
       const mapped = this.mapErr(err);
       if (mapped.connection) {
         broken = true;

@@ -2372,8 +2372,8 @@ program
  */
 async function buildCliRepoRouter(): Promise<import('../mcp/repo-router').RepoRouter | null> {
   const { RepoRouter } = await import('../mcp/repo-router');
-  const { resolveRegistryCoords } = await import('../db/attach-resolver');
-  const coords = resolveRegistryCoords();
+  const { resolveRouterRegistry } = await import('../db/attach-resolver');
+  const coords = resolveRouterRegistry();
   if (!coords) return null;
   return new RepoRouter(coords);
 }

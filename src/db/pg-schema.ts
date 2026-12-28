@@ -33,6 +33,12 @@ export function readPgSqlAsset(relFromSrc: string): string {
   throw new Error(`PostgreSQL schema asset not found: ${relFromSrc}`);
 }
 
+export const GRAPH_SCHEMA_VERSION = 1;
+
+export function getGraphPgDDL(): string {
+  return readPgSqlAsset('db/schema.postgres.sql');
+}
+
 export function getRegistryPgDDL(): string {
   return readPgSqlAsset('registry/schema.registry.postgres.sql');
 }

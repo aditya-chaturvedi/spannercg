@@ -13,9 +13,12 @@
  */
 
 import type { SpannerStore } from '../db/spanner-store';
+import type { PostgresStore } from '../db/postgres-store';
 import type { GraphStore } from '../db/driver';
 import type { RegistryStore } from '../registry/registry-store';
 import type { JobLedger } from '../registry/job-ledger';
+import type { PostgresRegistryStore } from '../registry/postgres-registry-store';
+import type { PgJobLedger } from '../registry/postgres-job-ledger';
 import type { RemoteGraphStore, WriteSink, HydrationSource, TraversalOps } from './remote-graph';
 import type { IRegistryStore, IJobLedger } from './registry';
 
@@ -28,3 +31,6 @@ export type RemoteGraphStoreIsHydrationSource = Assert<RemoteGraphStore extends 
 export type RemoteGraphStoreIsTraversalOps = Assert<RemoteGraphStore extends TraversalOps ? true : false>;
 export type RegistryStoreIsIRegistryStore = Assert<RegistryStore extends IRegistryStore ? true : false>;
 export type JobLedgerIsIJobLedger = Assert<JobLedger extends IJobLedger ? true : false>;
+export type PostgresStoreIsRemoteGraphStore = Assert<PostgresStore extends RemoteGraphStore ? true : false>;
+export type PostgresRegistryStoreIsIRegistryStore = Assert<PostgresRegistryStore extends IRegistryStore ? true : false>;
+export type PgJobLedgerIsIJobLedger = Assert<PgJobLedger extends IJobLedger ? true : false>;

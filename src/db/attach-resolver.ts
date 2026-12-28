@@ -40,6 +40,11 @@ import {
 } from './connection-profile';
 import { envSpannerBackendConfig, envRegistryBackendConfig, defaultSpannerDatabaseId, type SpannerBackendConfig, type RegistryBackendConfig } from './spanner-config';
 import type { RegistryConfig, RegistryRepoRow } from '../registry/registry-store';
+import {
+  formatPgLabel, isPgSelected, PgConfigError, resolvePgProfile,
+  type PgConnectionProfile, type PostgresBackendConfig,
+} from './pg-config';
+import type { RemoteBackendConfig } from '../storage/remote-graph';
 
 /** Literal (not the project-config export) so this module stays import-light —
  *  `directory.ts` calls the sync gate from the root walk, and project-config
@@ -189,7 +194,7 @@ export const __clearAttachCachesForTests = clearAttachCaches;
 // ── the async resolution (registry lookup) ──────────────────────────────────
 
 export type AttachResolution =
-  | { ok: true; source: 'env' | 'registry'; cfg: SpannerBackendConfig; repoId?: string }
+  | { ok: true; source: 'env' | 'registry'; cfg: RemoteBackendConfig; repoId?: string }
   | { ok: false; reason: 'no-identity' | 'no-coords' | 'repo-not-registered' | 'registry-unreachable'; detail: string };
 
 /**
@@ -210,6 +215,19 @@ export class AttachResolutionError extends Error {
 
 /** Injectable registry read so the resolver is testable without Spanner. */
 export type RegistryLister = (coords: RegistryConfig) => Promise<RegistryRepoRow[]>;
+
+/** Injectable PostgreSQL registry read (the same seam for the PostgreSQL engine). */
+export type PgRegistryLister = (profile: PgConnectionProfile, password?: string) => Promise<RegistryRepoRow[]>;
+
+async function defaultListPgRepos(profile: PgConnectionProfile, password?: string): Promise<RegistryRepoRow[]> {
+  const { PostgresRegistryStore } = await import('../registry/postgres-registry-store');
+  const store = PostgresRegistryStore.open(profile, password === undefined ? {} : { password });
+  try {
+    return await store.listRepos();
+  } finally {
+    await store.close().catch(() => undefined);
+  }
+}
 
 async function defaultListRepos(coords: RegistryConfig): Promise<RegistryRepoRow[]> {
   const { RegistryStore } = await import('../registry/registry-store');
@@ -252,9 +270,13 @@ const RESOLUTION_OK_TTL_MS = 5 * 60_000;
  */
 export async function resolveAttachBackend(
   projectRoot: string,
-  deps: { env?: NodeJS.ProcessEnv; listRepos?: RegistryLister } = {},
+  deps: { env?: NodeJS.ProcessEnv; listRepos?: RegistryLister; listPgRepos?: PgRegistryLister } = {},
 ): Promise<AttachResolution> {
   const env = deps.env ?? process.env;
+
+  // PostgreSQL engine (SPANNERCG_BACKEND=postgres or SPANNERCG_PG_URL/HOST set):
+  // its own coordinates and registry; the Spanner path below is untouched.
+  if (isPgSelected(env)) return resolvePgAttach(projectRoot, env, deps.listPgRepos ?? defaultListPgRepos);
 
   const block = envSpannerBackendConfig(env);
   if (block) return { ok: true, source: 'env', cfg: block };
@@ -313,6 +335,84 @@ export async function resolveAttachBackend(
       database: hit.graph_database,
     },
   });
+}
+
+/** The registry a cross-repo router should read: PostgreSQL when selected and configured,
+ *  else the Spanner shared-instance coordinates (null when neither resolves). */
+export type RouterRegistryTarget =
+  | { engine: 'postgres'; conn: PgConnectionProfile; password?: string }
+  | RegistryConfig;
+
+export function resolveRouterRegistry(env: NodeJS.ProcessEnv = process.env): RouterRegistryTarget | null {
+  if (isPgSelected(env)) {
+    try {
+      const r = resolvePgProfile(env);
+      return r ? { engine: 'postgres', conn: r.profile, ...(r.password !== undefined ? { password: r.password } : {}) } : null;
+    } catch {
+      return null;
+    }
+  }
+  return resolveRegistryCoords(env);
+}
+
+async function resolvePgAttach(projectRoot: string, env: NodeJS.ProcessEnv, list: PgRegistryLister): Promise<AttachResolution> {
+  let resolved: ReturnType<typeof resolvePgProfile>;
+  try {
+    resolved = resolvePgProfile(env);
+  } catch (err) {
+    if (err instanceof PgConfigError) return { ok: false, reason: 'no-coords', detail: err.message };
+    throw err;
+  }
+  if (!resolved) {
+    return {
+      ok: false, reason: 'no-coords',
+      detail: 'PostgreSQL is selected but no connection is configured — set SPANNERCG_PG_URL (or SPANNERCG_PG_HOST + SPANNERCG_PG_DATABASE).',
+    };
+  }
+  const { profile, password } = resolved;
+
+  // Explicit single-graph target (CI/test): SPANNERCG_PG_SCHEMA names the graph schema.
+  const pinned = env.SPANNERCG_PG_SCHEMA?.trim();
+  if (pinned) {
+    const cfg: PostgresBackendConfig = { engine: 'postgres', conn: profile, schema: pinned };
+    return { ok: true, source: 'env', cfg };
+  }
+
+  const cached = resolutionCache.get(projectRoot);
+  if (cached && Date.now() - cached.at < (cached.res.ok ? RESOLUTION_OK_TTL_MS : RESOLUTION_FAIL_TTL_MS)) return cached.res;
+  const remember = (res: AttachResolution): AttachResolution => {
+    resolutionCache.set(projectRoot, { at: Date.now(), res });
+    return res;
+  };
+
+  const repoId = attachRepoIdentity(projectRoot);
+  if (!repoId) {
+    return remember({
+      ok: false, reason: 'no-identity',
+      detail: `${projectRoot} has no committed repoId (spannercg.json) and no git origin to derive one from.`,
+    });
+  }
+  const label = formatPgLabel(profile);
+  let rows: RegistryRepoRow[];
+  try {
+    rows = await withTimeout(list(profile, password), REGISTRY_LOOKUP_TIMEOUT_MS);
+  } catch (err) {
+    return remember({
+      ok: false, reason: 'registry-unreachable',
+      detail: `Could not reach the shared PostgreSQL registry (${label}) to look up "${repoId}": ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+  const exact = rows.find((r) => r.repo_id === repoId);
+  const ci = exact ? [exact] : rows.filter((r) => r.repo_id.toLowerCase() === repoId.toLowerCase());
+  const hit = exact ?? (ci.length === 1 ? ci[0] : undefined);
+  if (!hit) {
+    return remember({
+      ok: false, reason: 'repo-not-registered',
+      detail: `"${repoId}" is not indexed on the shared PostgreSQL registry (${label}). ` +
+        `A platform writer onboards it with \`spannercg index\`; until then use your local tools here.`,
+    });
+  }
+  return remember({ ok: true, source: 'registry', repoId: hit.repo_id, cfg: { engine: 'postgres', conn: profile, schema: hit.graph_database } });
 }
 
 // ── the writer-side resolution (index / sync / push) ────────────────────────

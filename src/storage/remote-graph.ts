@@ -24,6 +24,11 @@
 
 import type { SpannerStore } from '../db/spanner-store';
 import type { GraphStore } from '../db/driver';
+import type { SpannerBackendConfig } from '../db/spanner-config';
+import type { PostgresBackendConfig } from '../db/pg-config';
+
+/** Coordinates of a remote graph: Spanner (Cloud or Omni) or PostgreSQL. */
+export type RemoteBackendConfig = SpannerBackendConfig | PostgresBackendConfig;
 
 /**
  * Indexing write path: the methods the push pipeline (spanner-push*.ts,
